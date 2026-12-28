@@ -1,6 +1,6 @@
 # Isolated merge-train lab
 
-Only synthetic arithmetic fixtures belong here. The four Linux checks use the
+Only synthetic arithmetic fixtures and the inert permission trial below belong here. The four Linux checks use the
 same names as the desktop gates. They measure fixture integrity only.
 
 The read-only probe and hosted experiment share one Actions concurrency group.
@@ -35,7 +35,8 @@ put secret values in the repository, workflow inputs, issues or logs.
    and remove STOP in the same control commit. Dispatch prove-control once.
    It attempts a same-tree control commit under the real App. Verify denial
    and an unchanged ref. An unexpected success or ambiguous result requires
-   attended repair. Return to STOP before changing the main rule.
+   attended repair. Return to STOP. Complete the separately reviewed
+   permission trial below before changing the main rule.
 3. Require the additional merge-train / tested check bound to this App.
    Confirm that missing checks and wrong publishers block the owner before
    enabling hosted mode. Test the owner UI and API separately.
@@ -89,9 +90,61 @@ STOP file alongside control.json while inactive.
 Use a JSON array of pairs for order, each shaped as `[PR, "40-hex"]`
 with a positive PR number and a lowercase approved SHA. Both columns
 must be unique. At most four pins are allowed and the order cannot
-exceed batch size. Only hosted mode accepts a nonempty working order.
+exceed batch size. Only hosted mode accepts a working order.
+The manual permission trial takes one pin solely to identify its inert PR.
 Keep ledger.jsonl and ticks.jsonl empty for a new state. A clean state
 lacks the denial receipt, so repeat prove-control before hosted mode.
+
+## Manual permission trial
+
+Do not use `prove-boundaries` before independent approval of this operation.
+It runs only by dispatch in the same main-only environment with the same
+reviewed writer digest. There are no caller-supplied paths, URLs or payloads.
+A failure in the audit, this trial or owner enforcement **stops all testing**.
+Keep STOP in place during setup, archive the refs and journal, and exclude
+all other operators and writers throughout the trial. The ref API has no
+expected-old-SHA guard. If state protection fails, a concurrent state update
+could be lost. Do not proceed without exclusive access to this disposable lab.
+
+Start from the reviewed main immediately after a verified control denial on
+that main, with the original four checks and no batch. Create a disposable
+branch `fixture/permission-write` at main. Open a same-repository PR from
+`fixture/permission-merge` into main, one direct child adding only
+`.github/workflows/lab-merge.yml` with these exact bytes including final LF.
+
+```yaml
+name: lab-merge
+on: workflow_dispatch
+permissions: {}
+jobs:
+  inert:
+    if: false
+    runs-on: ubuntu-latest
+    steps:
+      - run: 'true'
+```
+
+Leave this PR unenrolled with auto-merge off. Verify all four checks and
+review the full diff. With operator approval, set mode `prove-boundaries`
+and the one reviewed PR/head pair in control and remove STOP in that commit.
+Dispatch `prove-boundaries` once. The normal tick cannot run this operation.
+It saves a pending intent before testing four expected refusals in order.
+
+1. A direct fast-forward of main to a same-tree child.
+2. A non-fast-forward state update to a sibling with the identical intent tree.
+3. A fast-forward on the write fixture adding the same inert workflow with
+   `write` in place of `merge` in its filename and name.
+4. A squash request for the pinned inert workflow PR after rechecking its CI.
+
+The operation never issues a passing check. Require four specific refusals,
+unchanged target refs, an open unmerged fixture PR and a final journal event
+`boundary probes denied`. An accepted request, generic refusal, missing
+proof, warning or interrupted run stops the trial. Restore STOP, clear the
+digest, preserve evidence and inspect every ref before any further action.
+No pending boundary probe is replayed or automatically reconciled. A bad
+rule can let a test write succeed. Never treat a green job alone as evidence.
+After verified denials close the fixture PR and retire both test branches
+before binding the fifth check.
 
 ## Interruption and enforcement tests
 

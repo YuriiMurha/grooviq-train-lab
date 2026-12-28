@@ -4,7 +4,7 @@ on:
     inputs:
       operation:
         type: choice
-        options: [audit, prove-control, tick]
+        options: [audit, prove-control, prove-boundaries, tick]
         default: audit
         required: true
   schedule:

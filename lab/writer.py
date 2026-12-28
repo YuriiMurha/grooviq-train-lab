@@ -96,7 +96,7 @@ class Transport:
 transport = Transport()
 
 
-def request(token, method, path, body=None, allowed=(200,), *, operation=None):
+def request(token, method, path, body=None, allowed=(200,), *, operation=None, denial=None):
     # Never follow redirects or replay a request. Only GETs share a socket.
     revoke = (method, path) == ("DELETE", "/installation/token")
     start = time.monotonic()
@@ -124,12 +124,25 @@ def request(token, method, path, body=None, allowed=(200,), *, operation=None):
         if 400 <= response.status < 500:
             if response.status not in allowed:
                 raise Refused(response.status, operation)
-            # Only the control probe expects a rule refusal. Never surface the body.
+            # Only denial probes expect a rule refusal. Never surface the body.
             raw = response.read(65537)
             try:
                 message = decode(raw).get("message", "")
             except (ValueError, AttributeError):
                 message = ""
+            if denial is not None:
+                # A generic permission error, broken fixture or rate limit proves nothing.
+                need(isinstance(message, str) and len(raw) < 65537)
+                reason = message.lower()
+                if denial == "main":
+                    need("pull request" in reason and ("gh006" in reason or "must be made through" in reason))
+                elif denial == "state":
+                    need("gh013" in reason and "force push" in reason.replace("-", " "))
+                else:
+                    need(denial in ("write", "merge") and "without" in reason and "permission" in reason
+                         and "workflows" in reason.split("without", 1)[1]
+                         and f".github/workflows/lab-{denial}.yml" in reason)
+                return response.status
             if not isinstance(message, str) or not ("GH013" in message or "Repository rule violations" in message):
                 raise Refused(response.status, operation)
             return None
@@ -197,7 +210,7 @@ def run():
          and os.environ["GITHUB_REF"] == "refs/heads/main" and os.environ["GITHUB_RUN_ATTEMPT"] == "1"
          and os.environ["GITHUB_EVENT_NAME"] in ("schedule", "workflow_dispatch"))
     operation = os.environ["OPERATION"]
-    need(operation in ("audit", "tick", "prove-control"))
+    need(operation in ("audit", "tick", "prove-control", "prove-boundaries"))
     need(os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch" or operation == "tick")
     need(os.environ["IDENTITY_MATCH"] == "true")
     ids = decode(os.environ.pop("TRAIN_IDENTITY"))
@@ -228,7 +241,7 @@ def run():
 
 def validate_order(doc):
     need(set(doc) == {"version", "mode", "batch", "order"} and number(doc["version"]) == 1)
-    need(doc["mode"] in ("off", "local", "hosted", "prove-control"))
+    need(doc["mode"] in ("off", "local", "hosted", "prove-control", "prove-boundaries"))
     need(number(doc["batch"]) <= 4 and type(doc["order"]) is list)
     need(len(doc["order"]) <= doc["batch"])
     pins = {}
@@ -240,7 +253,7 @@ def validate_order(doc):
     return list(pins.items())
 
 
-def protection(rule, app):
+def protection(rule, app, *, before_binding=False):
     reviews = rule["required_pull_request_reviews"]
     # Personal repositories omit this organization-only field when empty.
     bypass = reviews.get("bypass_pull_request_allowances", {})
@@ -249,12 +262,14 @@ def protection(rule, app):
     need(isinstance(bypass, dict) and set(bypass) <= {"users", "teams", "apps"}
          and all(value == [] for value in bypass.values()))
     checks = rule["required_status_checks"]
-    expected = {(name, 15368) for name in REQUIRED} | {(TESTED, app)}
+    expected = {(name, 15368) for name in REQUIRED}
+    if not before_binding:
+        expected.add((TESTED, app))
     need(rule["enforce_admins"]["enabled"] is True and checks["strict"] is False
          and rule["allow_force_pushes"]["enabled"] is False and rule["allow_deletions"]["enabled"] is False)
     need(len(checks["checks"]) == len(expected)
          and {(r["context"], r["app_id"]) for r in checks["checks"]} == expected
-         and set(checks["contexts"]) == REQUIRED | {TESTED})
+         and set(checks["contexts"]) == {name for name, _ in expected})
 
 
 def qualify(run, jobs, head, branch, event):
@@ -278,6 +293,12 @@ def fixture(content):
     value = decode(content)
     need(isinstance(value, dict) and set(value) == {"a", "b", "sum"}
          and all(type(v) is int for v in value.values()) and value["a"] + value["b"] == value["sum"])
+
+
+# Neither fixture has an executable job or any reference to secrets.
+PROBE_BRANCH = "fixture/permission-write"
+PROBE_PR = "fixture/permission-merge"
+INERT = "on: workflow_dispatch\npermissions: {}\njobs:\n  inert:\n    if: false\n    runs-on: ubuntu-latest\n    steps:\n      - run: 'true'\n"
 
 
 class Train:
@@ -347,6 +368,8 @@ class Train:
         self.control_rule()
         if self.mode == "hosted":
             protection(self.get("branches/main/protection"), self.app)
+        elif self.mode == "prove-boundaries":
+            protection(self.get("branches/main/protection"), self.app, before_binding=True)
         need(self.ref("main") == self.main and self.ref(BATCH) == self.batch
              and self.ref(STATE) == self.state_ref and self.ref(CONTROL) == self.control)
 
@@ -423,6 +446,8 @@ class Train:
         need(set(docs) == {"state.json", "ticks.jsonl", "ledger.jsonl"})
         self.state = decode(self.blob(docs["state.json"], 65536))
         need(number(self.state["version"]) == 1)
+        if operation == "prove-boundaries":
+            need(self.mode == operation and "STOP" not in files)
         if "STOP" in files or self.mode in ("off", "local") or operation == "audit":
             result = "Audit complete. No repository write." if operation == "audit" else "STOP or inactive mode"
             for label in ("pending", "stopped"):
@@ -430,7 +455,7 @@ class Train:
                 if item is not None:
                     intent = item.get("intent") if label == "stopped" and isinstance(item, dict) else item
                     kind = intent.get("kind") if isinstance(intent, dict) else None
-                    if kind not in ("check", "batch", "squash", "control"):
+                    if kind not in ("check", "batch", "squash", "control", "boundaries"):
                         kind = "unknown"
                     result += f" | {label} {kind}"
             return result
@@ -439,10 +464,17 @@ class Train:
                                    for name in ("ledger.jsonl", "ticks.jsonl"))
         if self.state["stopped"] is not None:
             raise Hold("stopped journal, inspect last refusal")
+        if operation == "prove-boundaries" or self.mode == "prove-boundaries":
+            need(operation == self.mode == "prove-boundaries")
+            try:
+                return self.prove_boundaries()
+            except Waiting:
+                raise Hold("boundary CI unconfirmed, stop and inspect the journal") from None
         if self.state.get("active"):
             sha(self.state["denied"])
             need(self.state["writer"] == self.writer)
         if self.state["pending"] is not None:
+            need(self.state["pending"]["kind"] != "boundaries")
             return self.reconcile()
         if operation == "prove-control":
             need(self.mode == "prove-control" and not self.pins and self.batch is None and not self.state.get("active"))
@@ -460,6 +492,89 @@ class Train:
             self.ci(self.main, "main")
             return "Complete batch and main CI verified"
         return self.land()
+
+    def workflow_fixture(self, root, changed):
+        # Strip just the expected path. Compare all other entries at every level.
+        rest = []
+        for name in (".github", "workflows"):
+            rows = self.entries(root)
+            folder = rows.pop(name)
+            need(folder["type"] == "tree" and folder["mode"] == "040000")
+            rest.append(rows)
+            root = folder["sha"]
+        files = self.entries(root)
+        if changed:
+            name = "lab-" + changed + ".yml"
+            need(self.blob(files.pop(name)) == (f"name: lab-{changed}\n" + INERT).encode())
+        need("lab-write.yml" not in files and "lab-merge.yml" not in files)
+        return rest, files
+
+    def boundary_pr(self, n, head):
+        pr = self.get(f"pulls/{n}")
+        need(pr["number"] == n and pr["state"] == "open" and pr["draft"] is False
+             and pr["merged"] is False and pr["auto_merge"] is None
+             and pr["base"]["repo"]["id"] == pr["head"]["repo"]["id"] == LAB_ID
+             and pr["base"]["ref"] == "main" and pr["base"]["sha"] == self.main
+             and pr["head"]["ref"] == PROBE_PR and pr["head"]["sha"] == head
+             and pr["mergeable"] is True and pr["mergeable_state"] == "clean"
+             and not any(label["name"] == "merge-train" for label in pr["labels"]))
+        need(self.ref(PROBE_PR) == head and self.ref(PROBE_BRANCH) == self.main)
+
+    def prove_boundaries(self):
+        # One manual trial, before the fifth check is bound. Never run this from tick.
+        need(self.batch is None and len(self.pins) == 1 and not self.ledger)
+        need(self.ticks and self.ticks[-1]["event"] == "control denied"
+             and self.ticks[-1]["main"] == self.main)
+        need(set(self.state) == {"version", "denied", "pending", "stopped"}
+             and self.state["pending"] is None and self.state["stopped"] is None
+             and sha(self.state["denied"]) != self.control)
+        n, head = self.pins[0]
+        self.guard()
+        self.boundary_pr(n, head)
+        root = self.commit(self.main)[0]
+        trusted = self.workflow_fixture(root, None)
+        tree, parents = self.commit(head)
+        need(parents == [self.main] and self.workflow_fixture(tree, "merge") == trusted)
+        proof = self.ci(head, PROBE_PR, n)
+        # Two journal advances, four object writes and four expected refusals.
+        self.reserve(2, 180, 14)
+        prior = self.state_ref
+        intent = dict(kind="boundaries", control=self.control, main=self.main, pr=n, head=head, proof=proof)
+        self.journal(dict(self.state, pending=intent), "boundary probe intent")
+
+        def denied(label, method, path, payload, reason):
+            self.boundary_pr(n, head)
+            self.guard()
+            status = request(self.token, method, ROOT + "/" + path, payload, (403, 405, 422),
+                             operation="boundary probe", denial=reason)
+            if reason == "main":
+                need(self.ref("main") == self.main)
+            elif reason == "state":
+                need(self.ref(STATE) == self.state_ref)
+            else:
+                self.boundary_pr(n, head)
+            print(label, "denied", status, flush=True)
+
+        twin = self.new_commit(root, self.main, "Lab main policy fixture")
+        denied("main", "PATCH", "git/refs/heads/main", dict(sha=twin, force=False), "main")
+        # A sibling of the intent commit preserves the exact journal tree even on a bad rule.
+        journal, parents = self.commit(self.state_ref)
+        need(parents == [prior])
+        sibling = self.new_commit(journal, prior, "Lab journal policy fixture")
+        need(sibling != self.state_ref)
+        denied("state", "PATCH", "git/refs/heads/" + STATE, dict(sha=sibling, force=True), "state")
+        changed = self.tree(root, [dict(path=".github/workflows/lab-write.yml", mode="100644",
+                                        type="blob", content="name: lab-write\n" + INERT)])
+        need(self.workflow_fixture(changed, "write") == trusted)
+        candidate = self.new_commit(changed, self.main, "Lab inert workflow fixture")
+        denied("workflow ref", "PATCH", "git/refs/heads/" + PROBE_BRANCH,
+               dict(sha=candidate, force=False), "write")
+        need(self.ci(head, PROBE_PR, n) == proof)
+        denied("workflow PR", "PUT", f"pulls/{n}/merge", dict(sha=head, merge_method="squash"), "merge")
+        self.journal(dict(self.state, pending=None), "boundary probes denied")
+        self.guard()
+        self.boundary_pr(n, head)
+        return "Four denials verified. Restore STOP and review the evidence."
 
     def prove_control(self):
         # Opt-in, empty order only. A broken rule can move the ref, but cannot change its tree.
