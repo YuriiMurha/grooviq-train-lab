@@ -32,6 +32,7 @@ class GitHub:
         self.calls, self.connections = [], []
         self.reads = Counter()
         self.latency = self.elapsed = 0
+        self.write_latency = None
         self.intercept = lambda method, path, body: None
         self.change = lambda path, data: None
         self.link = None
@@ -136,7 +137,7 @@ class GitHub:
             kinds = ["creation","update","deletion"] if control else ["non_fast_forward","deletion"]
             return dict(enforcement="active",target="branch",
                         conditions=dict(ref_name=dict(include=["refs/heads/"+ref],exclude=[])),
-                        bypass_actors=[dict(actor_id=5,actor_type="RepositoryRole",bypass_mode="always")],
+                        current_user_can_bypass="never",
                         rules=[dict(type=t) for t in kinds])
         if path.startswith("git/matching-refs/heads/"):
             name = path.split("/",3)[3]
@@ -229,7 +230,7 @@ class GitHub:
                 path = split.path.removeprefix(w.ROOT).lstrip("/") if url.startswith(w.ROOT) else split.path
                 self.path = path
                 body = json.loads(data) if data else None
-                api.elapsed += api.latency
+                api.elapsed += api.latency if method == "GET" or api.write_latency is None else api.write_latency
                 api.calls.append((method,path))
                 self.reply = api.intercept(method,path,body)
                 if self.reply is None:

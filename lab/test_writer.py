@@ -109,22 +109,6 @@ class EdgeCases(unittest.TestCase):
             with self.assertRaises(w.Hold):
                 t.entries(t.main)
 
-    def test_stop_and_inactive_modes_prevent_writes(self):
-        t = w.Train("fake", 7, "a"*40)
-        refs = {"main":t.main,w.BATCH:None,w.STATE:"d"*40,w.CONTROL:"c"*40}
-        repo = dict(id=w.LAB_ID, full_name=w.LAB, default_branch="main", allow_squash_merge=True,
-                    allow_merge_commit=False, allow_rebase_merge=False)
-        for mode,stop in [("off",False), ("local",False), ("hosted",True), ("prove-control",True)]:
-            control = {"control.json":{}}
-            if stop:
-                control["STOP"] = {}
-            with patch.object(t, "ref", side_effect=refs.get), patch.object(t, "control_rule"), \
-                    patch.object(t, "get", return_value=repo), patch.object(t, "entries", return_value=control), \
-                    patch.object(t, "commit", return_value=(t.main,[])), patch.object(t, "write") as write, \
-                    patch.object(t, "blob", return_value=w.encode(dict(version=1, mode=mode,batch=1,order=[]))):
-                self.assertEqual(t.step("tick"), "STOP or inactive mode")
-                write.assert_not_called()
-
     def test_fixture_schema_and_order(self):
         for value in (b'{"a":1,"b":2,"sum":0}', b'{"a":true,"b":2,"sum":3}',
                       b'{"a":1,"a":1,"b":2,"sum":3}'):

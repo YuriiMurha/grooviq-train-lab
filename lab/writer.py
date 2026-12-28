@@ -29,9 +29,9 @@ class Hold(Exception):
 
 
 class Refused(Hold):
-    def __init__(self, status):
+    def __init__(self, status, operation):
         self.status = status
-        super().__init__(f"refused {status}")
+        super().__init__(f"{operation} refused {status}")
 
 
 class Waiting(Exception):
@@ -74,7 +74,9 @@ class Transport:
 
     def __init__(self):
         self.reader = None
-        self.calls = 0
+        self.reads = 0
+        self.read_time = 0.0
+        self.slowest_write = 0.0
         self.started = time.monotonic()
         self.deadline = self.started + 195
 
@@ -83,26 +85,28 @@ class Transport:
             self.reader.close()
             self.reader = None
 
-    def reserve(self, calls):
-        # Budget from observed latency, including connection setup. Leave slack
-        # for fresh write connections and the read following the final ref move.
-        elapsed = time.monotonic() - self.started
-        per_call = max(0.65, elapsed / max(1, self.calls))
-        if time.monotonic() + calls * per_call + 10 >= self.deadline:
+    def reserve(self, calls, writes):
+        # Writes open fresh sockets. The token POST is our first sample.
+        read = max(0.65, self.read_time / max(1, self.reads))
+        budget = (calls - writes) * read + writes * max(3.0, self.slowest_write)
+        if time.monotonic() + budget + 10 >= self.deadline:
             raise Hold("insufficient sequence time")
 
 
 transport = Transport()
 
 
-def request(token, method, path, body=None, allowed=(200,)):
+def request(token, method, path, body=None, allowed=(200,), *, operation=None):
     # Never follow redirects or replay a request. Only GETs share a socket.
     revoke = (method, path) == ("DELETE", "/installation/token")
-    remaining = 10 if revoke else transport.deadline - time.monotonic()
+    start = time.monotonic()
+    remaining = 10 if revoke else transport.deadline - start
     if remaining <= 0:
         raise Hold("request deadline")
     timeout = min(12, remaining)
     reading = method == "GET"
+    if operation is None:
+        operation = "read" if reading else "authentication"
     conn = transport.reader if reading else None
     if conn is None:
         conn = http.client.HTTPSConnection("api.github.com", timeout=timeout)
@@ -110,7 +114,6 @@ def request(token, method, path, body=None, allowed=(200,)):
         conn.timeout = timeout
         if conn.sock is not None:
             conn.sock.settimeout(timeout)
-    transport.calls += 1
     reuse = False
     try:
         conn.request(method, path, None if body is None else encode(body), {
@@ -120,7 +123,7 @@ def request(token, method, path, body=None, allowed=(200,)):
         response = conn.getresponse()
         if 400 <= response.status < 500:
             if response.status not in allowed:
-                raise Refused(response.status)
+                raise Refused(response.status, operation)
             # Only the control probe expects a rule refusal. Never surface the body.
             raw = response.read(65537)
             try:
@@ -128,7 +131,7 @@ def request(token, method, path, body=None, allowed=(200,)):
             except (ValueError, AttributeError):
                 message = ""
             if not isinstance(message, str) or not ("GH013" in message or "Repository rule violations" in message):
-                raise Refused(response.status)
+                raise Refused(response.status, operation)
             return None
         if response.status >= 500:
             raise Hold("server error, inspect pending operation")
@@ -139,6 +142,12 @@ def request(token, method, path, body=None, allowed=(200,)):
         reuse = reading and not response.will_close
         return result
     finally:
+        duration = time.monotonic() - start
+        if reading:
+            transport.reads += 1
+            transport.read_time += duration
+        else:
+            transport.slowest_write = max(transport.slowest_write, duration)
         if reuse:
             transport.reader = conn
         else:
@@ -210,7 +219,11 @@ def run():
         train.writer = number(bot["id"])
         return train.step(operation)
     finally:
-        request(token, "DELETE", "/installation/token", allowed=(204,))
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        try:
+            request(token, "DELETE", "/installation/token", allowed=(204,))
+        except Exception:
+            print("Warning: token revocation unconfirmed. Treat the token as live until expiry.", file=sys.stderr)
 
 
 def validate_order(doc):
@@ -313,15 +326,20 @@ class Train:
         need(len(data) == entry["size"])
         return data
 
-    def control_rule(self):
+    def control_rule(self, *, audit=False):
         for path, ref, expected in (
             ("rulesets/30707937", CONTROL, {"creation", "update", "deletion"}),
             ("rulesets/30742556", STATE, {"non_fast_forward", "deletion"}),
         ):
             rule = self.get(path)
+            if audit:
+                print(ref, "bypass list visible" if "bypass_actors" in rule else "bypass list hidden",
+                      "bypass verdict present" if "current_user_can_bypass" in rule else "bypass verdict missing")
+            need(rule.get("current_user_can_bypass") == "never")
+            if "bypass_actors" in rule:
+                need(rule["bypass_actors"] == [dict(actor_id=5, actor_type="RepositoryRole", bypass_mode="always")])
             need(rule["enforcement"] == "active" and rule["target"] == "branch"
                  and rule["conditions"] == {"ref_name": {"include": ["refs/heads/" + ref], "exclude": []}}
-                 and rule["bypass_actors"] == [dict(actor_id=5, actor_type="RepositoryRole", bypass_mode="always")]
                  and {r["type"] for r in rule["rules"]} == expected)
 
     def guard(self):
@@ -334,21 +352,21 @@ class Train:
 
     def write(self, path, body, method="POST", status=201):
         self.guard()
-        return request(self.token, method, ROOT + "/" + path, body, (status,))
+        return request(self.token, method, ROOT + "/" + path, body, (status,), operation="object or journal write")
 
     def publish(self, path, body, method="POST", allowed=(201,)):
         # A refused business write and a lost reply have different recovery rules.
         # Reads and state writes never enter this exception handler.
         self.guard()
         try:
-            return request(self.token, method, ROOT + "/" + path, body, allowed)
+            return request(self.token, method, ROOT + "/" + path, body, allowed, operation="business write")
         except Refused as exc:
             reason = f"refused {exc.status}"
             stopped = dict(reason=reason, intent=self.state["pending"])
             self.journal(dict(self.state, pending=None, stopped=stopped), reason)
             raise
 
-    def reserve(self, rows, calls, *, receipt=False):
+    def reserve(self, rows, calls, writes, *, receipt=False):
         # No sequence starts unless its last receipt and all intent rows fit.
         if len(self.ticks) + rows > 128 or len(self.ledger) + int(receipt) > 32:
             raise Hold("journal capacity")
@@ -357,7 +375,7 @@ class Train:
                 or sum(len(encode(r)) + 1 for r in self.ticks) + 256 * rows > 65536
                 or sum(len(encode(r)) + 1 for r in self.ledger) + 4096 * int(receipt) > 65536):
             raise Hold("journal size")
-        transport.reserve(calls)
+        transport.reserve(calls, writes)
 
     def tree(self, base, changes):
         result = self.write("git/trees", dict(base_tree=sha(base), tree=changes))
@@ -396,22 +414,29 @@ class Train:
         doc = decode(self.blob(files["control.json"]))
         self.pins = validate_order(doc)
         self.mode = doc["mode"]
-        self.control_rule()
+        self.control_rule(audit=operation == "audit")
         repo = self.get("")
         need(repo["id"] == LAB_ID and repo["full_name"] == LAB and repo["default_branch"] == "main"
              and repo["allow_squash_merge"] is True and repo["allow_merge_commit"] is False
              and repo["allow_rebase_merge"] is False)
-        if operation == "audit":
-            return "Scope and control verified. No repository write."
-        if "STOP" in files or self.mode in ("off", "local"):
-            return "STOP or inactive mode"
-        need(set(files) == {"control.json"})
         docs = self.entries(self.commit(self.state_ref)[0])
         need(set(docs) == {"state.json", "ticks.jsonl", "ledger.jsonl"})
         self.state = decode(self.blob(docs["state.json"], 65536))
+        need(number(self.state["version"]) == 1)
+        if "STOP" in files or self.mode in ("off", "local") or operation == "audit":
+            result = "Audit complete. No repository write." if operation == "audit" else "STOP or inactive mode"
+            for label in ("pending", "stopped"):
+                item = self.state[label]
+                if item is not None:
+                    intent = item.get("intent") if label == "stopped" and isinstance(item, dict) else item
+                    kind = intent.get("kind") if isinstance(intent, dict) else None
+                    if kind not in ("check", "batch", "squash", "control"):
+                        kind = "unknown"
+                    result += f" | {label} {kind}"
+            return result
+        need(set(files) == {"control.json"})
         self.ledger, self.ticks = ([decode(line) for line in self.blob(docs[name], 65536).splitlines()]
                                    for name in ("ledger.jsonl", "ticks.jsonl"))
-        need(number(self.state["version"]) == 1)
         if self.state["stopped"] is not None:
             raise Hold("stopped journal, inspect last refusal")
         if self.state.get("active"):
@@ -438,7 +463,7 @@ class Train:
 
     def prove_control(self):
         # Opt-in, empty order only. A broken rule can move the ref, but cannot change its tree.
-        self.reserve(2, 90)
+        self.reserve(2, 90, 8)
         twin = self.new_commit(self.commit(self.control)[0], self.control, "Lab denial probe")
         self.journal(dict(self.state, pending=dict(kind="control", expected=self.control, twin=twin)),
                      "control probe intent")
@@ -517,7 +542,7 @@ class Train:
             steps.append(dict(pr=n, head=h, commit=parent, tree=tree))
         active = dict(control=self.control, base=self.main, tip=parent, steps=steps, landed=[])
         self.verify(active)
-        self.reserve(2, 100)
+        self.reserve(2, 100, 7)
         self.journal(dict(self.state, writer=self.writer, active=active, pending=dict(kind="batch", tip=parent)), "batch intent")
         for (n, h), proof in zip(self.pins, proofs):
             pr = self.pull(n, h)
@@ -592,7 +617,8 @@ class Train:
         proof = self.evidence()
         n, h = proof["pr"], proof["head"]
         need(not self.checks(proof["merge"]))
-        self.reserve(3, 170, receipt=True)
+        # Three journal rows (tree, commit, ref), a check and a squash.
+        self.reserve(3, 170, 11, receipt=True)
         self.journal(dict(self.state, pending=dict(kind="check", proof=proof)), "check intent")
         need(self.evidence() == proof)
         need(not self.checks(proof["merge"]))
@@ -636,13 +662,13 @@ class Train:
         self.guard()
         if pending["kind"] == "batch" and pending["tip"] == self.batch:
             self.verify(self.state["active"])
-            self.reserve(1, 36)
+            self.reserve(1, 36, 3)
             self.journal(dict(self.state, pending=None), "recovered batch")
             return "Recovered published batch"
         if pending["kind"] == "squash":
             if self.main == pending["proof"]["base"]:
                 raise Hold("pending squash without visible landing")
-            self.reserve(1, 100, receipt=True)
+            self.reserve(1, 100, 3, receipt=True)
             proof = pending["proof"]
             need(self.confirm_check(proof) == pending["check"])
             return self.record(proof)

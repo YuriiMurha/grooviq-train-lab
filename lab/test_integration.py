@@ -167,7 +167,7 @@ class Integration(unittest.TestCase):
     def test_prove_control_denial(self):
         g = GitHub()
         g.denial = "generic refusal, private details"
-        with self.assertRaisesRegex(w.Refused,"^refused 422$"):
+        with self.assertRaisesRegex(w.Refused,"^business write refused 422$"):
             g.tick("prove-control")
         self.assertEqual(g.read()["stopped"]["reason"],"refused 422")
         for status in (200,500):
@@ -684,3 +684,338 @@ class Integration(unittest.TestCase):
             with self.assertRaises(w.Hold):
                 train.record(train.state["pending"]["proof"])
         self.assertFalse(train.state["active"]["landed"])
+
+    def test_ruleset_visibility_requires_personal_denial(self):
+        for path in ("rulesets/30707937", "rulesets/30742556"):
+            for bad in [dict(current_user_can_bypass="always"), dict(current_user_can_bypass="pull_request"),
+                        lambda r: r.pop("current_user_can_bypass"), dict(bypass_actors=[])]:
+                g = GitHub()
+                g.change = replace(path, bad)
+                with self.subTest(path=path, bad=bad), self.assertRaises(w.Hold):
+                    g.tick("audit")
+                self.assertFalse(writes(g))
+            g = GitHub()
+            g.change = replace(path, dict(bypass_actors=[dict(actor_id=5, actor_type="RepositoryRole",
+                                                              bypass_mode="always")]))
+            self.assertIn("Audit complete", g.tick("audit"))
+
+    def test_refused_probe_never_repeats(self):
+        g = GitHub()
+        g.denial = "generic"
+        with self.assertRaises(w.Refused):
+            g.tick("prove-control")
+        g.denial = "GH013"
+        with self.assertRaisesRegex(w.Hold, "stopped journal"):
+            g.tick("prove-control")
+        self.assertFalse(writes(g))
+
+    def test_successful_rerun_at_each_intent_invalidates_proof(self):
+        for kind in ("check", "squash"):
+            g = GitHub().published()
+            def supersede(path, obj):
+                if path == "git/refs/heads/" + w.STATE and (g.read()["pending"] or {}).get("kind") == kind:
+                    run = g.runs[g.refs[w.BATCH]]
+                    run["run_attempt"] += 1
+                    for job in g.jobs[run["id"]]["jobs"]:
+                        job["run_attempt"] = run["run_attempt"]
+            g.change = supersede
+            with self.subTest(kind=kind), self.assertRaises(w.Hold):
+                g.tick()
+            self.assertEqual(len(g.checks), int(kind == "squash"))
+            self.assertNotIn("pulls/1/merge", writes(g))
+            self.assertEqual(g.read()["pending"]["kind"], kind)
+
+    def test_latest_run_after_jobs_must_still_qualify(self):
+        g = GitHub().published()
+        g.change = replace("actions/runs/2", dict(conclusion="cancelled"))
+        with self.assertRaises(w.Hold):
+            g.tick()
+        self.assertFalse(writes(g))
+
+    def test_later_pin_withdrawal_and_red_main(self):
+        g = GitHub(2).published()
+        g.pulls[2]["labels"] = []
+        with self.assertRaises(w.Hold):
+            g.tick()
+        self.assertFalse(writes(g))
+        g = GitHub(2).published()
+        g.tick()
+        g.runs[g.refs["main"]]["conclusion"] = "failure"
+        with self.assertRaises(w.Hold):
+            g.tick()
+        self.assertFalse(writes(g))
+
+    def test_expired_request_never_opens_connection(self):
+        with patch.object(w.transport, "deadline", w.time.monotonic() - 1), \
+                patch.object(w.http.client,"HTTPSConnection") as conn:
+            with self.assertRaisesRegex(w.Hold, "request deadline"):
+                w.request("fake", "POST", "/example")
+            conn.assert_not_called()
+        with self.assertRaisesRegex(w.Hold, "wall time exhausted"):
+            w.expire()
+
+    def test_server_500_leaves_ambiguous_intent(self):
+        g = GitHub().published()
+        g.intercept = lambda m,p,b: (500,{}) if p == "pulls/1/merge" else None
+        with self.assertRaisesRegex(w.Hold,"server error"):
+            g.tick()
+        self.assertEqual(g.read()["pending"]["kind"], "squash")
+        self.assertIsNone(g.read()["stopped"])
+
+    def test_slow_writes_reserved_before_first_intent(self):
+        g = GitHub(4).published()
+        for _ in range(3):
+            g.tick()
+        g.latency, g.write_latency = 0.6, 11.9
+        with self.assertRaisesRegex(w.Hold, "insufficient sequence time"):
+            g.tick()
+        self.assertFalse(writes(g))
+        self.assertIsNone(g.read()["pending"])
+        self.assertEqual(len(g.checks),3)
+        with patch.object(w.time, "monotonic", return_value=0):
+            budget = w.Transport()
+            budget.deadline = 12.9
+            with self.assertRaisesRegex(w.Hold, "insufficient sequence time"):
+                budget.reserve(1,1)
+
+    def test_revoke_cannot_replace_success_or_failure(self):
+        import io
+        for failure in (False, True):
+            g = GitHub().published()
+            disarmed = []
+            def refuse(method,path,body):
+                if path == "/installation/token":
+                    disarmed.append(timer.call_args.args if timer.call_args else None)
+                    return 401,dict(message="private details")
+                if path == "check-runs" and failure:
+                    return 409,{}
+            g.intercept = refuse
+            with patch.object(w.signal,"setitimer") as timer, patch.object(w.sys,"stderr",io.StringIO()) as err:
+                if failure:
+                    with self.assertRaisesRegex(w.Refused, "business write refused 409"):
+                        g.tick()
+                else:
+                    self.assertIn("Verified squash", g.tick())
+                self.assertEqual(disarmed, [(w.signal.ITIMER_REAL,0)])
+                self.assertIn("revocation unconfirmed",err.getvalue())
+                self.assertNotIn("private details",err.getvalue())
+
+    def test_stopped_ticks_report_only_known_kinds(self):
+        for mode,stop in [("off",False), ("local",False), ("hosted",True), ("prove-control",True)]:
+            for field,kind in [("pending","check"),("stopped","control"),("pending","private-value")]:
+                g = GitHub()
+                g.control(mode,[],stop)
+                intent = dict(kind=kind,details="sensitive")
+                state = g.read()
+                state[field] = intent if field=="pending" else dict(intent=intent)
+                g.reset_state(state)
+                result = g.tick()
+                expected = "unknown" if kind=="private-value" else kind
+                self.assertEqual(result, f"STOP or inactive mode | {field} {expected}")
+                self.assertFalse(writes(g))
+
+    def test_read_and_journal_refusals_do_not_claim_business_hold(self):
+        for path,reason in [("pulls/1","read"), ("git/refs/heads/"+w.STATE, "object or journal write")]:
+            g = GitHub().published()
+            g.intercept = lambda m,p,b: (403,{}) if p == path else None
+            with self.assertRaisesRegex(w.Refused, f"^{reason} refused 403$"):
+                g.tick()
+            self.assertIsNone(g.read()["stopped"])
+
+    def test_completed_batch_still_needs_final_main_ci(self):
+        g = GitHub().published()
+        g.tick()
+        g.runs[g.refs["main"]]["conclusion"] = "failure"
+        with self.assertRaises(w.Hold):
+            g.tick()
+        self.assertFalse(writes(g))
+
+    def test_missing_and_pending_ci_are_waits_before_journaling(self):
+        for result in (dict(total_count=0,workflow_runs=[]),
+                       dict(total_count=1,workflow_runs=[dict(status="queued")])):
+            g = GitHub().published()
+            g.change = replace("actions/workflows/ci.yml/runs",result)
+            with self.assertRaises(w.Waiting):
+                g.tick()
+            self.assertFalse(writes(g))
+
+    def test_no_merge_sha_and_unseen_squash_have_distinct_holds(self):
+        g = GitHub().published()
+        g.change = replace("pulls/1",dict(merge_commit_sha=None))
+        with self.assertRaisesRegex(w.Hold, "^test merge unavailable$"):
+            g.tick()
+        g.change = lambda path,obj: None
+        g.intercept = lambda m,p,b: (500,{}) if p=="pulls/1/merge" else None
+        with self.assertRaises(w.Hold):
+            g.tick()
+        with self.assertRaisesRegex(w.Hold, "^pending squash without visible landing$"):
+            g.tick()
+        self.assertFalse(writes(g))
+
+    def test_malformed_flags_never_relax_policy(self):
+        for path,fields in [
+            ("", dict(allow_squash_merge=False)), ("",dict(allow_merge_commit=None)),
+            ("",dict(allow_rebase_merge=None)), ("pulls/1",dict(merged=None)),
+            ("pulls/1",dict(draft=None)), ("pulls/1",dict(auto_merge=dict(enabled=True))),
+            ("branches/main/protection",dict(allow_deletions=dict(enabled=None))),
+            ("branches/main/protection",dict(allow_force_pushes=dict(enabled=None))),
+            ("branches/main/protection",lambda rule:rule["required_status_checks"].update(strict=None)),
+        ]:
+            with self.subTest(path=path,fields=fields):
+                g = GitHub().published()
+                g.change = replace(path,fields)
+                with self.assertRaises(w.Hold):
+                    g.tick()
+                self.assertFalse(writes(g))
+        g = GitHub().published()
+        g.change = replace("git/trees/"+g.commits[g.root]["tree"]["sha"],dict(truncated=None))
+        with self.assertRaises(w.Hold):
+            g.tick()
+        with self.assertRaises(w.Hold):
+            w.number(0)
+
+    def test_proof_read_changed_mid_tick_and_latest_attempt_mismatch(self):
+        # A newer attempt must not validate the job list just read from the previous one.
+        g = GitHub().published()
+        def advance(path,obj):
+            if path=="actions/runs/2":
+                obj["run_attempt"] += 1
+        g.change = advance
+        with self.assertRaises(w.Hold):
+            g.tick()
+        self.assertFalse(writes(g))
+
+    def test_authentication_scope_uses_independent_lab_identity(self):
+        g = GitHub()
+        g.change = replace("/installation/repositories",
+            dict(repositories=[dict(full_name="YuriiMurha/grooviq-train-lab", id=1515188427,
+                                    owner=dict(id=69917252))]))
+        self.assertIn("Audit complete",g.tick("audit"))
+
+    def test_non_probe_rule_error_and_bad_status_are_not_control_proof(self):
+        for status in (400,403,422):
+            g = GitHub().published()
+            g.intercept = lambda m,p,b: (status,dict(message="GH013")) if p=="check-runs" else None
+            with self.assertRaisesRegex(w.Refused, f"business write refused {status}"):
+                g.tick()
+        g = GitHub()
+        g.intercept = lambda m,p,b: (403,dict(message="GH013")) if p=="git/refs/heads/"+w.CONTROL else None
+        g.tick("prove-control")
+        self.assertEqual(g.read()["denied"],g.refs[w.CONTROL])
+
+    def test_reserve_tracks_observed_reads_and_writes_separately(self):
+        g = GitHub().published()
+        g.latency, g.write_latency = 0.1, 11.9
+        with self.assertRaisesRegex(w.Hold, "insufficient sequence time"):
+            g.tick()
+        self.assertFalse(writes(g))
+        with patch.object(w.time,"monotonic",return_value=0):
+            t = w.Transport()
+            t.reads, t.read_time, t.slowest_write = 1, 2.0, 4.0
+            t.deadline = 16
+            with self.assertRaises(w.Hold):
+                t.reserve(2,1)
+            t.deadline = 16.01
+            t.reserve(2,1)
+            t.read_time = 0
+            t.deadline = 14.64
+            with self.assertRaises(w.Hold):
+                t.reserve(2,1)
+
+    def test_request_deadline_and_transport_boundaries(self):
+        with patch.object(w.time,"monotonic",return_value=1), patch.object(w,"transport",w.Transport()):
+            with patch.object(w.http.client,"HTTPSConnection") as conn:
+                w.transport.deadline = 1
+                with self.assertRaises(w.Hold):
+                    w.request("fake","GET","/app")
+                conn.assert_not_called()
+            g = GitHub()
+            w.transport.deadline = 1.5
+            with patch.object(w.http.client,"HTTPSConnection",g.connection):
+                w.request("fake","GET","/app")
+                self.assertEqual(w.transport.reads,1)
+                w.transport.close()
+                self.assertTrue(g.connections[0][0].closed)
+
+    def test_download_time_and_timer_cleanup(self):
+        with patch.dict(w.os.environ,TRAIN_START="100"), patch.object(w,"transport",w.Transport()), \
+                patch.object(w.signal,"signal"), patch.object(w.signal,"setitimer") as timer, \
+                patch.object(w,"run",return_value="done"), patch.object(w.time,"time") as wall:
+            for current,remaining in [(100,195),(294,1)]:
+                wall.return_value = current
+                self.assertEqual(w.main(),"done")
+                self.assertEqual(timer.call_args_list[-2].args,(w.signal.ITIMER_REAL,remaining))
+                self.assertEqual(timer.call_args.args,(w.signal.ITIMER_REAL,0))
+            wall.return_value = 295
+            with self.assertRaises(w.Hold):
+                w.main()
+
+    def test_exact_fixture_size_allowed(self):
+        w.fixture(b'{"a":1,"b":2,"sum":3}'.ljust(256))
+        g = GitHub().ready()
+        h = g.order[0][1]
+        folder = g.trees[g.trees[g.commits[h]["tree"]["sha"]]["fixtures"]["sha"]]
+        folder["fixture-1.json"] = g.file("fixture-1.json",'{"a":1,"b":2,"sum":3}'.ljust(256))
+        g.tick()
+        self.assertIn(w.BATCH,g.refs)
+
+    def test_audit_reports_visibility_and_clean_revocation(self):
+        import io
+        from contextlib import redirect_stdout, redirect_stderr
+        g = GitHub()
+        g.change = replace("rulesets/30742556", dict(bypass_actors=[
+            dict(actor_id=5, actor_type="RepositoryRole", bypass_mode="always")]))
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            g.tick("audit")
+        self.assertIn("merge-train/control bypass list hidden bypass verdict present", out.getvalue())
+        self.assertIn("merge-train/state bypass list visible bypass verdict present", out.getvalue())
+        self.assertFalse(err.getvalue())
+        with redirect_stdout(io.StringIO()) as out:
+            g.tick()
+        self.assertFalse(out.getvalue())
+
+    def test_near_deadline_includes_all_landing_writes(self):
+        g = GitHub(4).published()
+        for _ in range(3):
+            g.tick()
+        g.latency = 0.67
+        with self.assertRaisesRegex(w.Hold,"insufficient sequence time"):
+            g.tick()
+        self.assertFalse(writes(g))
+
+    def test_plain_refusal_and_redirect_have_different_recovery(self):
+        g = GitHub().published()
+        g.intercept = lambda m,p,b: (399,{}) if p=="check-runs" else None
+        with self.assertRaises(w.Hold):
+            g.tick()
+        self.assertEqual(g.read()["pending"]["kind"], "check")
+        self.assertIsNone(g.read()["stopped"])
+
+    def test_zero_approvals_accepts_explicitly_empty_bypass_lists(self):
+        from test_writer import policy
+        rule = policy()
+        rule["required_pull_request_reviews"]["bypass_pull_request_allowances"] = dict(users=[],teams=[],apps=[])
+        w.protection(rule,7)
+
+    def test_byte_budget_counts_every_newline_before_writes(self):
+        t = w.Train("fake",7,"a"*40)
+        t.state, t.ticks, t.ledger = {}, [], []
+        with patch.object(w,"transport",w.Transport()):
+            for name,room in [("state",8192),("ticks",256),("ledger",4096)]:
+                def fill(size):
+                    if name == "state":
+                        t.state = {"data":"x"*(size-len(w.encode({"data":""})))}
+                    else:
+                        setattr(t,name,["x"*(size-3)])
+                fill(65536-room)
+                t.reserve(1,36,3,receipt=True)
+                fill(65537-room)
+                with self.assertRaisesRegex(w.Hold,"journal size"):
+                    t.reserve(1,36,3,receipt=True)
+                t.state,t.ticks,t.ledger = {},[],[]
+
+    def test_full_ledger_rejects_receipt_directly(self):
+        t = w.Train("fake",7,"a"*40)
+        t.ticks, t.ledger = [], [{}]*32
+        with self.assertRaises(w.Hold):
+            t.journal({}, "extra", {"status":"complete"})

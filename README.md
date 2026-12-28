@@ -17,9 +17,12 @@ Keep STOP and mode off through independent security review. Do not generate a
 key before approval. In Settings → Secrets and variables → Actions confirm
 neither TRAIN_APP_PRIVATE_KEY nor TRAIN_IDENTITY exists as a repository
 secret. Use environment secrets only and check those names again afterward.
-Immediately after pasting and saving the PEM, delete the downloaded .pem file
-and its Trash copy, then clear the clipboard. Revoke a misplaced key. Use the main-only merge-train environment with bypass
-disabled. Pin the reviewed writer digest in TRAIN_WRITER_SHA256. The protected
+Confirm the App lists exactly one private key. If it lists more, stop and
+revoke the extras before proceeding. Immediately after saving the PEM,
+delete the downloaded .pem and its Trash copy, clear the clipboard and
+remove the entry from clipboard history, including Spotlight and clipboard
+managers. Revoke a misplaced key. Use the main-only merge-train environment
+with bypass disabled. Pin the reviewed writer digest in TRAIN_WRITER_SHA256. The protected
 variables TRAIN_APP_ID, TRAIN_CLIENT_ID and TRAIN_INSTALLATION_ID must match
 the corresponding string fields of the single-line TRAIN_IDENTITY environment
 secret. This keeps plain values out of the runner's step environment display.
@@ -58,6 +61,13 @@ strict mode off. The state ruleset blocks deletion and non-fast-forward
 updates except attended administrator resets. Control allows only admin
 updates, creation and deletion.
 
+Before each lab session, Quality reads both rulesets as the owner on the Mac.
+Archive both responses with a UTC timestamp in private Ops. Verify the only
+bypass is the administrator repository role, with no user, team or App
+exceptions. The writer also requires a personal bypass verdict of `never` on
+both rulesets. It checks the full list if visible. Missing personal verdicts
+hold all operations. The audit reports field visibility without values.
+
 When the GitHub UI cannot select the source, an administrator can bind the
 fifth check through the API. Read the current main protection first. Use
 `PATCH /repos/YuriiMurha/grooviq-train-lab/branches/main/protection/required_status_checks`
@@ -93,7 +103,8 @@ after verification. A missing result or disputed check stays pending for
 operator inspection. Never clear pending state or retry on a timeout alone.
 The bounded lab journal stops at capacity.
 
-STOP blocks subsequent guarded writes, including recovery. It cannot recall a
+STOP reports the pending or stopped operation kind without printing its payload.
+It blocks subsequent guarded writes, including recovery. It cannot recall a
 request already sent or invalidate an existing success. In the disposable
 lab, test cancellation after check publication, label withdrawal, head change,
 base movement and attempted owner merges. Record each result separately.
@@ -115,7 +126,20 @@ does not authorize production use, updater changes or local writer retirement.
    bot, approved head, exact prefix tree and original batch CI attempt for
    each squash. Never erase a missing receipt. Keep the trial stopped until
    an operator has reconciled the evidence. A STOP commit changes control,
-   so do not simply remove STOP to resume a pending epoch.
+   so removing STOP in another commit does not restore that epoch.
+
+   For a verified pending batch or squash, keep scheduled runs disabled.
+   After operator approval, an administrator can restore the control ref to
+   the **exact prior commit** recorded in the verified intent or active
+   batch. Check the original pins and mode before restoring that ref.
+   Permit a single supervised recovery tick only while the matching pending
+   intent is still present. Verify the receipt and set STOP again before
+   any further tick. If that is unsafe or GitHub no longer serves the proof,
+   leave STOP in place. Record a manual receipt in private Ops with original
+   control, state, batch, run and attempt, PR heads, parents, landed trees,
+   issuer, evidence links and disposition. It is an audit record only and
+   must never be treated as an automatic qualification. Keep any disputed
+   or unproven landing stopped. Never reset a pending epoch on guesswork.
 4. Only after reconciliation, retire the disposable batch and close old
    fixture PRs. Keep state history by committing the clean documents above
    and empty JSONL files on top of state. Retain the archive. Confirm the
@@ -132,7 +156,10 @@ does not authorize production use, updater changes or local writer retirement.
 | Pending check | Inspect for a usable success on the test merge before retiring it. |
 | Pending squash | Compare main and the Bot's merge. Recover a verified receipt before reset. |
 | Pending control probe | Verify control stayed unchanged and inspect the rule denial. |
-| Refused 4xx | Inspect the stopped intent, branch rules, permissions and live head. Do not retry blindly. |
+| Business write refused | Inspect the stopped intent, branch rules, permissions and live head. If writing the refusal also failed, preserve the prior intent. |
+| Read or authentication refused | Check access and scope. No new stopped row is expected. |
+| Object or journal write refused | Inspect the last visible state ref, including any previous pending intent. No refusal row is guaranteed. |
+| Token revocation unconfirmed | Preserve the original outcome and assume the token is live until expiry. |
 | Deadline, transport or server error | Inspect pending state and the last remote effect. Do not repeat an uncertain write. |
 | Journal full | Archive and reconcile the entire epoch before starting clean. |
 | Missing proof, changed control, writer or policy | Check the reported function and line at the triggering revision, then reverify the trusted inputs. |
