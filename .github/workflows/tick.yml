@@ -1,0 +1,25 @@
+name: Read-only train probe
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '2-57/5 * * * *'
+permissions:
+  contents: read
+concurrency:
+  group: lab-train
+  cancel-in-progress: false
+jobs:
+  inspect:
+    if: github.repository_id == '1515188427' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+          sparse-checkout: lab
+      - run: python3 -I -B -m unittest discover -s lab
+      - name: Read pinned control and state without writing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -B lab/probe.py
