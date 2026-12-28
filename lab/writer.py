@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -24,12 +25,23 @@ PERMISSIONS = dict(contents="write", checks="write", pull_requests="read", issue
 
 
 class Hold(Exception):
+    """Only fixed diagnostics, never exception strings from GitHub or candidate data."""
+
+
+class Refused(Hold):
+    def __init__(self, status):
+        self.status = status
+        super().__init__(f"refused {status}")
+
+
+class Waiting(Exception):
     pass
 
 
 def need(ok):
     if not ok:
-        raise Hold()
+        frame = sys._getframe(1)
+        raise Hold(f"{frame.f_code.co_name} line {frame.f_lineno}")
 
 
 def sha(value):
@@ -57,21 +69,82 @@ def encode(value):
     return json.dumps(value, separators=(",", ":"), sort_keys=True).encode()
 
 
+class Transport:
+    """One run per process. Bound reads, writes and final verification alike."""
+
+    def __init__(self):
+        self.reader = None
+        self.calls = 0
+        self.started = time.monotonic()
+        self.deadline = self.started + 195
+
+    def close(self):
+        if self.reader is not None:
+            self.reader.close()
+            self.reader = None
+
+    def reserve(self, calls):
+        # Budget from observed latency, including connection setup. Leave slack
+        # for fresh write connections and the read following the final ref move.
+        elapsed = time.monotonic() - self.started
+        per_call = max(0.65, elapsed / max(1, self.calls))
+        if time.monotonic() + calls * per_call + 10 >= self.deadline:
+            raise Hold("insufficient sequence time")
+
+
+transport = Transport()
+
+
 def request(token, method, path, body=None, allowed=(200,)):
-    # Fixed origin, no redirects, retries, shell interpolation or API error bodies in logs.
-    conn = http.client.HTTPSConnection("api.github.com", timeout=12)
+    # Never follow redirects or replay a request. Only GETs share a socket.
+    revoke = (method, path) == ("DELETE", "/installation/token")
+    remaining = 10 if revoke else transport.deadline - time.monotonic()
+    if remaining <= 0:
+        raise Hold("request deadline")
+    timeout = min(12, remaining)
+    reading = method == "GET"
+    conn = transport.reader if reading else None
+    if conn is None:
+        conn = http.client.HTTPSConnection("api.github.com", timeout=timeout)
+    else:
+        conn.timeout = timeout
+        if conn.sock is not None:
+            conn.sock.settimeout(timeout)
+    transport.calls += 1
+    reuse = False
     try:
         conn.request(method, path, None if body is None else encode(body), {
             "Authorization": "Bearer " + token, "User-Agent": "grooviq-isolated-train",
             "X-GitHub-Api-Version": "2022-11-28", "Content-Type": "application/json",
             "Accept": "application/vnd.github+json"})
         response = conn.getresponse()
+        if 400 <= response.status < 500:
+            if response.status not in allowed:
+                raise Refused(response.status)
+            # Only the control probe expects a rule refusal. Never surface the body.
+            raw = response.read(65537)
+            try:
+                message = decode(raw).get("message", "")
+            except (ValueError, AttributeError):
+                message = ""
+            if not isinstance(message, str) or not ("GH013" in message or "Repository rule violations" in message):
+                raise Refused(response.status)
+            return None
+        if response.status >= 500:
+            raise Hold("server error, inspect pending operation")
         need(response.status in allowed and not response.getheader("Link"))
         raw = response.read(2_000_001)
         need(len(raw) <= 2_000_000)
-        return decode(raw) if raw else None
+        result = decode(raw) if raw else None
+        reuse = reading and not response.will_close
+        return result
     finally:
-        conn.close()
+        if reuse:
+            transport.reader = conn
+        else:
+            conn.close()
+            if reading:
+                transport.reader = None
 
 
 def jwt(client, key):
@@ -155,6 +228,13 @@ def validate_order(doc):
 
 
 def protection(rule, app):
+    reviews = rule["required_pull_request_reviews"]
+    # Personal repositories omit this organization-only field when empty.
+    bypass = reviews.get("bypass_pull_request_allowances", {})
+    need(type(reviews["required_approving_review_count"]) is int
+         and reviews["required_approving_review_count"] == 0)
+    need(isinstance(bypass, dict) and set(bypass) <= {"users", "teams", "apps"}
+         and all(value == [] for value in bypass.values()))
     checks = rule["required_status_checks"]
     expected = {(name, 15368) for name in REQUIRED} | {(TESTED, app)}
     need(rule["enforce_admins"]["enabled"] is True and checks["strict"] is False
@@ -190,7 +270,15 @@ def fixture(content):
 class Train:
     def __init__(self, token, app, main):
         self.token, self.app, self.main = token, app, main
-        self.start = time.monotonic()
+        self.objects = {}
+
+    def object(self, kind, revision):
+        key = (kind, sha(revision))
+        if key not in self.objects:
+            result = self.get("git/" + kind + "/" + revision)
+            need(result["sha"] == revision)
+            self.objects[key] = result
+        return self.objects[key]
 
     def get(self, path):
         return request(self.token, "GET", ROOT + ("/" + path if path else ""))
@@ -199,40 +287,44 @@ class Train:
         # A missing ref is accepted only from a complete, successful listing.
         full = "refs/heads/" + name
         rows = self.get("git/matching-refs/heads/" + name)
-        need(isinstance(rows, list) and len(rows) <= 1)
+        need(isinstance(rows, list))
+        rows = [row for row in rows if row["ref"] == full]
+        need(len(rows) <= 1)
         if not rows:
             need(name == BATCH)
             return None
-        need(rows[0]["ref"] == full and rows[0]["object"]["type"] == "commit")
+        need(rows[0]["object"]["type"] == "commit")
         return sha(rows[0]["object"]["sha"])
 
     def commit(self, revision):
-        item = self.get("git/commits/" + sha(revision))
-        need(item["sha"] == revision)
+        item = self.object("commits", revision)
         return sha(item["tree"]["sha"]), [sha(p["sha"]) for p in item["parents"]]
 
     def entries(self, tree):
-        obj = self.get("git/trees/" + sha(tree))
-        need(obj["sha"] == tree and obj["truncated"] is False)
+        obj = self.object("trees", tree)
+        need(obj["truncated"] is False)
         return unique((e["path"], e) for e in obj["tree"])
 
     def blob(self, entry, limit=8192):
         need(entry["mode"] == "100644" and entry["type"] == "blob" and 0 <= entry["size"] <= limit)
-        raw = self.get("git/blobs/" + sha(entry["sha"]))
-        need(raw["sha"] == entry["sha"] and raw["encoding"] == "base64")
+        raw = self.object("blobs", entry["sha"])
+        need(raw["encoding"] == "base64")
         data = base64.b64decode(raw["content"].replace("\n", ""), validate=True)
         need(len(data) == entry["size"])
         return data
 
     def control_rule(self):
-        rule = self.get("rulesets/30707937")
-        need(rule["enforcement"] == "active" and rule["target"] == "branch"
-             and rule["conditions"] == {"ref_name": {"include": ["refs/heads/" + CONTROL], "exclude": []}}
-             and rule["bypass_actors"] == [dict(actor_id=5, actor_type="RepositoryRole", bypass_mode="always")]
-             and {r["type"] for r in rule["rules"]} == {"creation", "update", "deletion"})
+        for path, ref, expected in (
+            ("rulesets/30707937", CONTROL, {"creation", "update", "deletion"}),
+            ("rulesets/30742556", STATE, {"non_fast_forward", "deletion"}),
+        ):
+            rule = self.get(path)
+            need(rule["enforcement"] == "active" and rule["target"] == "branch"
+                 and rule["conditions"] == {"ref_name": {"include": ["refs/heads/" + ref], "exclude": []}}
+                 and rule["bypass_actors"] == [dict(actor_id=5, actor_type="RepositoryRole", bypass_mode="always")]
+                 and {r["type"] for r in rule["rules"]} == expected)
 
     def guard(self):
-        need(time.monotonic() - self.start < 200)
         scope(self.token)
         self.control_rule()
         if self.mode == "hosted":
@@ -243,6 +335,29 @@ class Train:
     def write(self, path, body, method="POST", status=201):
         self.guard()
         return request(self.token, method, ROOT + "/" + path, body, (status,))
+
+    def publish(self, path, body, method="POST", allowed=(201,)):
+        # A refused business write and a lost reply have different recovery rules.
+        # Reads and state writes never enter this exception handler.
+        self.guard()
+        try:
+            return request(self.token, method, ROOT + "/" + path, body, allowed)
+        except Refused as exc:
+            reason = f"refused {exc.status}"
+            stopped = dict(reason=reason, intent=self.state["pending"])
+            self.journal(dict(self.state, pending=None, stopped=stopped), reason)
+            raise
+
+    def reserve(self, rows, calls, *, receipt=False):
+        # No sequence starts unless its last receipt and all intent rows fit.
+        if len(self.ticks) + rows > 128 or len(self.ledger) + int(receipt) > 32:
+            raise Hold("journal capacity")
+        # Fixed schemas for new rows, including at most four full pins per ledger entry.
+        if (len(encode(self.state)) + 8192 > 65536
+                or sum(len(encode(r)) + 1 for r in self.ticks) + 256 * rows > 65536
+                or sum(len(encode(r)) + 1 for r in self.ledger) + 4096 * int(receipt) > 65536):
+            raise Hold("journal size")
+        transport.reserve(calls)
 
     def tree(self, base, changes):
         result = self.write("git/trees", dict(base_tree=sha(base), tree=changes))
@@ -257,7 +372,7 @@ class Train:
     def journal(self, state, event, receipt=None):
         # New objects are unreachable until the non-force, single-parent state update.
         # A concurrent state child cannot be overwritten by this sibling.
-        need(len(self.ticks) < 128 and len(self.ledger) < 32)
+        need(len(self.ticks) < 128 and (receipt is None or len(self.ledger) < 32))
         row = dict(event=event, run=number(int(os.environ["GITHUB_RUN_ID"])), main=self.main,
                    at=datetime.datetime.now(datetime.timezone.utc).isoformat())
         self.ticks.append(row)
@@ -296,7 +411,9 @@ class Train:
         self.state = decode(self.blob(docs["state.json"], 65536))
         self.ledger, self.ticks = ([decode(line) for line in self.blob(docs[name], 65536).splitlines()]
                                    for name in ("ledger.jsonl", "ticks.jsonl"))
-        need(number(self.state["version"]) == 1 and self.state["stopped"] is None)
+        need(number(self.state["version"]) == 1)
+        if self.state["stopped"] is not None:
+            raise Hold("stopped journal, inspect last refusal")
         if self.state.get("active"):
             sha(self.state["denied"])
             need(self.state["writer"] == self.writer)
@@ -321,14 +438,12 @@ class Train:
 
     def prove_control(self):
         # Opt-in, empty order only. A broken rule can move the ref, but cannot change its tree.
+        self.reserve(2, 90)
         twin = self.new_commit(self.commit(self.control)[0], self.control, "Lab denial probe")
         self.journal(dict(self.state, pending=dict(kind="control", expected=self.control, twin=twin)),
                      "control probe intent")
-        self.guard()
-        error = request(self.token, "PATCH", ROOT + "/git/refs/heads/" + CONTROL,
-                        dict(sha=twin, force=False), (403, 422))
-        reason = error.get("message", "")
-        need(("GH013" in reason or "Repository rule violations" in reason) and self.ref(CONTROL) == self.control)
+        self.publish("git/refs/heads/" + CONTROL, dict(sha=twin, force=False), "PATCH", (403, 422))
+        need(self.ref(CONTROL) == self.control)
         self.journal(dict(self.state, pending=None, denied=self.control), "control denied")
         return "Control update denied by repository rule"
 
@@ -339,13 +454,13 @@ class Train:
             query["branch"] = branch
         page = self.get("actions/workflows/ci.yml/runs?" + urlencode(query))
         if page["total_count"] == 0:
-            raise Hold("waiting for CI")
+            raise Waiting()
         need(page["total_count"] == len(page["workflow_runs"]) == 1)
         run = page["workflow_runs"][0]
         if pr is not None:
             need([r["number"] for r in run["pull_requests"]] == [pr])
         if run["status"] != "completed":
-            raise Hold("waiting for CI")
+            raise Waiting()
         rid = number(run["id"])
         jobs = self.get(f"actions/runs/{rid}/jobs?filter=latest&per_page=100")
         proof = qualify(run, jobs, head, branch, event)
@@ -392,20 +507,22 @@ class Train:
     def build(self):
         need(sha(self.state["denied"]) != self.control)
         _, _, additions = self.additions(self.main)
-        parent, steps = self.main, []
+        parent, steps, proofs = self.main, [], []
         for (n, h), (name, entry) in zip(self.pins, additions):
             pr = self.pull(n, h)
-            self.ci(h, pr["head"]["ref"], n)
+            proofs.append(self.ci(h, pr["head"]["ref"], n))
             tree = self.tree(self.commit(parent)[0], [dict(path="fixtures/" + name, type="blob",
                                                           mode="100644", sha=entry["sha"])])
             parent = self.new_commit(tree, parent, f"Test fixture #{n}")
             steps.append(dict(pr=n, head=h, commit=parent, tree=tree))
         active = dict(control=self.control, base=self.main, tip=parent, steps=steps, landed=[])
         self.verify(active)
+        self.reserve(2, 100)
         self.journal(dict(self.state, writer=self.writer, active=active, pending=dict(kind="batch", tip=parent)), "batch intent")
-        for n, h in self.pins:
-            self.pull(n, h)
-        self.write("git/refs", dict(ref="refs/heads/" + BATCH, sha=parent))
+        for (n, h), proof in zip(self.pins, proofs):
+            pr = self.pull(n, h)
+            need(self.ci(h, pr["head"]["ref"], n) == proof)
+        self.publish("git/refs", dict(ref="refs/heads/" + BATCH, sha=parent))
         need(self.ref(BATCH) == parent)
         self.batch = parent
         self.journal(dict(self.state, pending=None), "batch published")
@@ -439,7 +556,7 @@ class Train:
         active = self.state["active"]
         need(self.mode == "hosted" and self.batch == active["tip"] and self.state["stopped"] is None)
         self.verify(active)
-        for n, h in self.pins[len(active["landed"]):]:
+        for n, h in self.pins[len(active["landed"])+1:]:
             self.pull(n, h)
         proof = self.ci(self.batch, BATCH)
         if active["landed"]:
@@ -448,6 +565,8 @@ class Train:
         n, h = self.pins[i]
         pr = self.pull(n, h)
         member = self.ci(h, pr["head"]["ref"], n)
+        if pr["merge_commit_sha"] is None:
+            raise Hold("test merge unavailable")
         merge = sha(pr["merge_commit_sha"])
         tree = active["steps"][i]["tree"]
         need(merge not in (self.main, h) and self.commit(merge) == (tree, [self.main, h]))
@@ -473,11 +592,12 @@ class Train:
         proof = self.evidence()
         n, h = proof["pr"], proof["head"]
         need(not self.checks(proof["merge"]))
+        self.reserve(3, 170, receipt=True)
         self.journal(dict(self.state, pending=dict(kind="check", proof=proof)), "check intent")
         need(self.evidence() == proof)
         need(not self.checks(proof["merge"]))
         rid, attempt = proof["proof"]
-        check = self.write("check-runs", dict(name=TESTED, head_sha=proof["merge"], status="completed",
+        check = self.publish("check-runs", dict(name=TESTED, head_sha=proof["merge"], status="completed",
             conclusion="success", external_id=hashlib.sha256(encode(proof)).hexdigest(),
             details_url=f"https://github.com/{LAB}/actions/runs/{rid}/attempts/{attempt}",
             output=dict(title="Verified fixture prefix", summary=encode(proof).decode())))
@@ -486,7 +606,7 @@ class Train:
                      "squash intent")
         need(self.evidence() == proof and self.confirm_check(proof) == check["id"])
         need(self.pull(n, h)["merge_commit_sha"] == proof["merge"])
-        result = self.write(f"pulls/{n}/merge", dict(sha=h, merge_method="squash"), "PUT", 200)
+        result = self.publish(f"pulls/{n}/merge", dict(sha=h, merge_method="squash"), "PUT", (200,))
         need(result["merged"] is True)
         self.main = sha(result["sha"])
         return self.record(proof)
@@ -516,22 +636,46 @@ class Train:
         self.guard()
         if pending["kind"] == "batch" and pending["tip"] == self.batch:
             self.verify(self.state["active"])
+            self.reserve(1, 36)
             self.journal(dict(self.state, pending=None), "recovered batch")
             return "Recovered published batch"
         if pending["kind"] == "squash":
+            if self.main == pending["proof"]["base"]:
+                raise Hold("pending squash without visible landing")
+            self.reserve(1, 100, receipt=True)
             proof = pending["proof"]
             need(self.confirm_check(proof) == pending["check"])
             return self.record(proof)
-        raise Hold()
+        raise Hold("unresolved pending intent")
+
+
+def expire(*_):
+    raise Hold("wall time exhausted")
+
+
+def main():
+    # Include the download, final GET and token cleanup in the four-minute job.
+    elapsed = max(0, time.time() - int(os.environ["TRAIN_START"]))
+    remaining = 195 - elapsed
+    need(remaining > 0)
+    transport.deadline = transport.started + remaining
+    signal.signal(signal.SIGALRM, expire)
+    signal.setitimer(signal.ITIMER_REAL, remaining)
+    try:
+        return run()
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        transport.close()
 
 
 if __name__ == "__main__":
     try:
-        print(run())
+        print(main())
+    except Waiting:
+        print("Waiting for canonical CI")
     except Hold as exc:
-        if exc.args == ("waiting for CI",):
-            print("Waiting for canonical CI")
-        else:
-            sys.exit("Hold: lab proof or policy mismatch. Inspect the protected refs.")
-    except Exception:
-        sys.exit("Hold: operation could not be verified. Inspect lab state before any retry.")
+        sys.exit(f"Hold: {exc}")
+    except Exception as exc:
+        import traceback
+        where = [s for s in traceback.extract_tb(exc.__traceback__) if s.filename == __file__][-1]
+        sys.exit(f"Hold: {where.name} line {where.lineno}. Inspect lab state before any retry.")

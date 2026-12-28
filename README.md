@@ -14,7 +14,11 @@ scope. Missing evidence, pagination and extra access stop the run.
 ## Before testing
 
 Keep STOP and mode off through independent security review. Do not generate a
-key before approval. Use the main-only merge-train environment with bypass
+key before approval. In Settings → Secrets and variables → Actions confirm
+neither TRAIN_APP_PRIVATE_KEY nor TRAIN_IDENTITY exists as a repository
+secret. Use environment secrets only and check those names again afterward.
+Immediately after pasting and saving the PEM, delete the downloaded .pem file
+and its Trash copy, then clear the clipboard. Revoke a misplaced key. Use the main-only merge-train environment with bypass
 disabled. Pin the reviewed writer digest in TRAIN_WRITER_SHA256. The protected
 variables TRAIN_APP_ID, TRAIN_CLIENT_ID and TRAIN_INSTALLATION_ID must match
 the corresponding string fields of the single-line TRAIN_IDENTITY environment
@@ -45,6 +49,41 @@ the repository, workflow inputs, issues or logs.
    squash parents and trees. Restore STOP after the trial. A new experiment
    requires attended archival and reset of the lab refs.
 
+## Lab rules and operator inputs
+
+Require a pull request on main with zero required approvals, no bypass
+allowances and admin enforcement. The personal repository omits empty
+organization bypass fields. Verify the four original Actions checks with
+strict mode off. The state ruleset blocks deletion and non-fast-forward
+updates except attended administrator resets. Control allows only admin
+updates, creation and deletion.
+
+When the GitHub UI cannot select the source, an administrator can bind the
+fifth check through the API. Read the current main protection first. Use
+`PATCH /repos/YuriiMurha/grooviq-train-lab/branches/main/protection/required_status_checks`
+with `strict` false and `checks` containing all four original context and
+publisher pairs plus `merge-train / tested` with the lab App's numeric
+`app_id` from private Ops. Read it back and verify all five names and IDs,
+admin enforcement and the PR rule. Never send just the fifth check.
+
+Start with these exact documents on their separate refs. Keep an empty
+STOP file alongside control.json while inactive.
+
+```json
+{"version":1,"mode":"off","order":[],"batch":4}
+```
+
+```json
+{"version":1,"pending":null,"stopped":null}
+```
+
+Use a JSON array of pairs for order, each shaped as `[PR, "40-hex"]`
+with a positive PR number and a lowercase approved SHA. Both columns
+must be unique. At most four pins are allowed and the order cannot
+exceed batch size. Only hosted mode accepts a nonempty working order.
+Keep ledger.jsonl and ticks.jsonl empty for a new state. A clean state
+lacks the denial receipt, so repeat prove-control before hosted mode.
+
 ## Interruption and enforcement tests
 
 The state branch stores intent before publishing a batch, issuing a check or
@@ -61,3 +100,45 @@ base movement and attempted owner merges. Record each result separately.
 GitHub's squash API accepts an expected head without an expected base.
 A usable stale check or any outside merge is a rollout blocker. This workflow
 does not authorize production use, updater changes or local writer retirement.
+
+## Inspection and reset
+
+1. Set STOP, disable the writer and wait for outstanding jobs and requests
+   to settle. Archive control and state SHAs, batch and main tips, the
+   workflow run and attempt links, raw journal and ledger in private Ops.
+   Preserve evidence before any reset.
+2. Compare the intent with live refs, PR head, enrollment, merge SHA,
+   issuer, external ID and check result on the test merge and bare head.
+   If a success survives, close the fixture PR and retire that authorization
+   before resuming. Record what the owner could still merge.
+3. If main moved, verify the first-parent chain, actual PR, merged_by App
+   bot, approved head, exact prefix tree and original batch CI attempt for
+   each squash. Never erase a missing receipt. Keep the trial stopped until
+   an operator has reconciled the evidence. A STOP commit changes control,
+   so do not simply remove STOP to resume a pending epoch.
+4. Only after reconciliation, retire the disposable batch and close old
+   fixture PRs. Keep state history by committing the clean documents above
+   and empty JSONL files on top of state. Retain the archive. Confirm the
+   four original checks, PR requirement, protected refs and STOP before a
+   fresh trial with new pins. Never force-update main.
+
+| Hold or observation | Operator action |
+| --- | --- |
+| Test merge unavailable | Wait for GitHub to recompute the merge, then verify both parents. |
+| Waiting for canonical CI | Check push delivery, workflow filters and runner capacity. Stop if delivery is missing. |
+| Multiple runs after reopening | Retire the fixture and use a fresh approved head. |
+| CI attempt changed after authorization | Preserve the old check and ledger, inspect main and requalify from a fresh trial. |
+| Pending batch | Reconcile only an exact published chain. Inspect an absent ref before reset. |
+| Pending check | Inspect for a usable success on the test merge before retiring it. |
+| Pending squash | Compare main and the Bot's merge. Recover a verified receipt before reset. |
+| Pending control probe | Verify control stayed unchanged and inspect the rule denial. |
+| Refused 4xx | Inspect the stopped intent, branch rules, permissions and live head. Do not retry blindly. |
+| Deadline, transport or server error | Inspect pending state and the last remote effect. Do not repeat an uncertain write. |
+| Journal full | Archive and reconcile the entire epoch before starting clean. |
+| Missing proof, changed control, writer or policy | Check the reported function and line at the triggering revision, then reverify the trusted inputs. |
+
+After the lab, disable the workflow, set STOP and mode off, reconcile all
+writes, and let issued tokens expire. Remove the environment secrets, revoke
+and delete the key, uninstall and delete the lab App. Never install it on
+Grooviq. A separately approved production App should reconsider Issues read,
+which the fixture writer does not need for PR labels.

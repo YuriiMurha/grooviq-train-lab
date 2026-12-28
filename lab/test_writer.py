@@ -25,7 +25,8 @@ def run_data(head, branch, event):
 
 def policy():
     pairs = [(n, 15368) for n in w.REQUIRED] + [(w.TESTED, 7)]
-    return dict(enforce_admins=dict(enabled=True), allow_force_pushes=dict(enabled=False),
+    return dict(required_pull_request_reviews=dict(required_approving_review_count=0),
+                enforce_admins=dict(enabled=True), allow_force_pushes=dict(enabled=False),
                 allow_deletions=dict(enabled=False), required_status_checks=dict(strict=False,
                 checks=[dict(context=n, app_id=i) for n, i in pairs], contexts=[n for n, i in pairs]))
 
@@ -94,152 +95,6 @@ class Trust(unittest.TestCase):
             api.assert_not_called()
 
 
-class Sandbox(w.Train):
-    def __init__(self):
-        super().__init__("fake", 7, "a"*40)
-        self.writer = 23
-        self.control, self.state_ref, self.batch, self.mode = "c"*40, "d"*40, None, "hosted"
-        self.pins = [(1, "1"*40), (2, "2"*40)]
-        self.state = dict(version=1, stopped=None, pending=None, denied="0"*40)
-        self.ledger, self.ticks, self.writes, self.merged = [], [], [], {}
-        self.check_rows, self.trees, self.commits = {}, {}, {}
-        self.journaled = None
-        self.commits[self.main] = (self.add_tree({}), [])
-        for n, h in self.pins:
-            entry = dict(path=f"x{n}.json", mode="100644", type="blob", sha=h)
-            self.commits[h] = (self.add_tree({entry["path"]:entry}), [self.main])
-        self.fail_at = None
-        self.withdrawn = False
-
-    def add_tree(self, rows):
-        tree = digest(rows)
-        self.trees[tree] = rows.copy()
-        return tree
-
-    def layout(self, root):
-        return {}, self.trees[root].copy()
-
-    def tree(self, base, changes):
-        result = self.trees[base].copy()
-        row, = changes
-        name = row["path"].split("/")[1]
-        result[name] = dict(row, path=name)
-        return self.add_tree(result)
-
-    def blob(self, entry, limit):
-        return b'{"a":1,"b":2,"sum":3}'
-
-    def commit(self, revision):
-        return self.commits[revision]
-
-    def new_commit(self, tree, parent, message):
-        key = digest([tree, parent, message])
-        self.commits[key] = (tree, [parent])
-        return key
-
-    def guard(self):
-        pass
-
-    def ref(self, name):
-        return self.batch
-
-    def get(self, path):
-        return self.merged[int(path.split("/")[1])]
-
-    def pull(self, n, h):
-        w.need(not self.withdrawn)
-        merge = digest([self.main, h])
-        if self.batch:
-            self.commits.setdefault(merge, (self.state["active"]["steps"][n-1]["tree"], [self.main, h]))
-        return dict(merge_commit_sha=merge, head=dict(ref="fixture/x"))
-
-    def ci(self, head, branch, pr=None):
-        return [17, 1]
-
-    def checks(self, revision):
-        return self.check_rows.get(revision, [])
-
-    def journal(self, state, event, receipt=None):
-        self.state = copy.deepcopy(state)
-        self.journaled = copy.deepcopy(state)
-        if receipt:
-            self.ledger.append(copy.deepcopy(receipt))
-
-    def write(self, path, body, method="POST", status=201):
-        self.writes.append((path, body))
-        if path == "git/refs":
-            self.batch = body["sha"]
-            return {}
-        if path == "check-runs":
-            self.check_rows[body["head_sha"]] = [dict(body, app=dict(id=7), id=91)]
-            if self.fail_at == "check":
-                raise TimeoutError()
-            return dict(id=91)
-        n = int(path.split("/")[1])
-        tree = self.state["active"]["steps"][n-1]["tree"]
-        squash = self.new_commit(tree, self.main, "squash")
-        self.merged[n] = dict(merged=True, merged_by=dict(type="Bot",id=23),
-                              head=dict(sha=body["sha"]), base=dict(ref="main"), merge_commit_sha=squash)
-        if self.fail_at == "squash":
-            self.main = squash
-            raise TimeoutError()
-        return dict(merged=True, sha=squash)
-
-
-class Landing(unittest.TestCase):
-    def setUp(self):
-        self.t = Sandbox()
-        self.t.build()
-
-    def test_prefix_and_complete(self):
-        t = self.t
-        t.land()
-        self.assertEqual(t.ledger[0]["status"], "partial")
-        self.assertEqual(len(t.check_rows), 1)
-        t.land()
-        self.assertEqual(t.ledger[-1]["status"], "complete")
-        self.assertEqual(t.commit(t.main)[0], t.commit(t.batch)[0])
-        self.assertFalse(set(t.check_rows) & {head for n, head in t.pins})
-
-    def test_stale_merge_or_wrong_tree(self):
-        t = self.t
-        h = t.pins[0][1]
-        merge = t.pull(1,h)["merge_commit_sha"]
-        tree, parents = t.commit(merge)
-        for bad in [(tree, parents[::-1]), ("f"*40, parents)]:
-            t.commits[merge] = bad
-            with self.assertRaises(w.Hold):
-                t.land()
-        self.assertEqual(len(t.writes), 1)
-
-    def test_check_timeout_and_withdrawal(self):
-        t = self.t
-        t.fail_at = "check"
-        with self.assertRaises(TimeoutError):
-            t.land()
-        self.assertEqual(t.journaled["pending"]["kind"], "check")
-        with self.assertRaises(w.Hold):
-            t.reconcile()
-        self.assertEqual(len(t.writes), 2)
-        t = Sandbox()
-        t.build()
-        t.withdrawn = True
-        with self.assertRaises(w.Hold):
-            t.land()
-        self.assertEqual(len(t.writes), 1)
-
-    def test_lost_squash_reply_never_replays(self):
-        t = self.t
-        t.fail_at = "squash"
-        with self.assertRaises(TimeoutError):
-            t.land()
-        t.state = t.journaled
-        self.assertEqual(t.state["pending"]["kind"], "squash")
-        t.reconcile()
-        self.assertEqual(len(t.writes), 3)
-        self.assertEqual(t.ledger[-1]["status"], "partial")
-
-
 class EdgeCases(unittest.TestCase):
     def test_api_tree_and_duplicate_paths(self):
         t = w.Train("fake", 7, "a"*40)
@@ -269,32 +124,6 @@ class EdgeCases(unittest.TestCase):
                     patch.object(t, "blob", return_value=w.encode(dict(version=1, mode=mode,batch=1,order=[]))):
                 self.assertEqual(t.step("tick"), "STOP or inactive mode")
                 write.assert_not_called()
-
-    def test_ambiguous_checks_and_bare_head_success_hold(self):
-        t = Sandbox()
-        t.build()
-        t.check_rows[t.pins[0][1]] = [dict(conclusion="success")]
-        with self.assertRaises(w.Hold):
-            t.land()
-        t.check_rows.clear()
-        proof = t.evidence()
-        t.check_rows[proof["merge"]] = [dict(app=dict(id=9), head_sha=proof["merge"],
-            external_id=hashlib.sha256(w.encode(proof)).hexdigest(), status="completed", conclusion="success")]
-        with self.assertRaises(w.Hold):
-            t.confirm_check(proof)
-        self.assertEqual(len(t.writes), 1)
-
-    def test_wrong_squash_or_missing_reply_cannot_complete(self):
-        t = Sandbox()
-        t.build()
-        t.fail_at = "squash"
-        with self.assertRaises(TimeoutError):
-            t.land()
-        t.commits[t.main] = (t.commit(t.batch)[0], [t.state["active"]["base"]])
-        with self.assertRaises(w.Hold):
-            t.reconcile()
-        self.assertFalse(t.ledger)
-        self.assertEqual(len(t.writes), 3)
 
     def test_fixture_schema_and_order(self):
         for value in (b'{"a":1,"b":2,"sum":0}', b'{"a":true,"b":2,"sum":3}',

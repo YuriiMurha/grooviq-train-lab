@@ -15,8 +15,24 @@ concurrency:
   group: lab-train
   cancel-in-progress: false
 jobs:
-  train:
+  # Environment variables become visible on the runner. A secret-free job
+  # exports only a boolean so the privileged job can be skipped entirely.
+  configured:
     if: github.repository_id == '1515188427' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    environment: merge-train
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    outputs:
+      ready: ${{ steps.config.outputs.ready }}
+    steps:
+      - id: config
+        env:
+          READY: ${{ vars.TRAIN_WRITER_SHA256 != '' }}
+        run: echo "ready=$READY" >> "$GITHUB_OUTPUT"
+  train:
+    needs: configured
+    if: needs.configured.outputs.ready == 'true' && github.repository_id == '1515188427' && github.ref == 'refs/heads/main' && github.run_attempt == 1
     environment: merge-train
     runs-on: ubuntu-latest
     timeout-minutes: 4
@@ -27,6 +43,7 @@ jobs:
           DIGEST: ${{ vars.TRAIN_WRITER_SHA256 }}
         run: |
           set -eu
+          echo "TRAIN_START=$(date +%s)" >> "$GITHUB_ENV"
           [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]]
           cd "$RUNNER_TEMP"
           curl --fail --silent --show-error --max-time 30 --proto '=https' \
