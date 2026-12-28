@@ -127,7 +127,10 @@ jobs:
 Leave this PR unenrolled with auto-merge off. Verify all four checks and
 review the full diff. With operator approval, set mode `prove-boundaries`
 and the one reviewed PR/head pair in control and remove STOP in that commit.
-Dispatch `prove-boundaries` once. The normal tick cannot run this operation.
+Dispatch `prove-boundaries` once. Scheduled ticks fail during this window.
+The next run can replace a queued dispatch in the shared concurrency group.
+Dispatch again only after confirming the first run never started, sent no
+request and left no intent.
 It saves a pending intent before testing four expected refusals in order.
 
 1. A direct fast-forward of main to a same-tree child.
@@ -136,15 +139,23 @@ It saves a pending intent before testing four expected refusals in order.
    `write` in place of `merge` in its filename and name.
 4. A squash request for the pinned inert workflow PR after rechecking its CI.
 
-The operation never issues a passing check. Require four specific refusals,
-unchanged target refs, an open unmerged fixture PR and a final journal event
-`boundary probes denied`. An accepted request, generic refusal, missing
-proof, warning or interrupted run stops the trial. Restore STOP, clear the
-digest, preserve evidence and inspect every ref before any further action.
-No pending boundary probe is replayed or automatically reconciled. A bad
-rule can let a test write succeed. Never treat a green job alone as evidence.
-After verified denials close the fixture PR and retire both test branches
-before binding the fifth check.
+The operation never issues a passing check. Each refusal needs HTTP 403,
+405 or 422 (also 409 for main) and an unchanged target on read-back.
+Only fixed reason labels reach the log. Review `reason not recognised`
+before relying on the result. A rate limit, truncated response, timeout,
+unexpected status, moved target or missing proof stops the trial.
+
+After success, restore STOP and remove the digest. Require both a green
+run and its final `boundary probes denied` journal entry. Check for late
+writes and revocation warnings. Close the unmerged fixture PR and retire
+both branches before binding the fifth check.
+
+If a probe succeeds in writing, record the result, set STOP, clear the
+digest and preserve every ref and journal entry. Leave an empty main
+commit in place. Never force main back. Reconcile a state sibling against
+the archived intent tree, delete the disposable write branch and revert
+any merged inert workflow by pull request. Block rollout until a fresh
+trial passes.
 
 ## Interruption and enforcement tests
 
@@ -215,6 +226,7 @@ does not authorize production use, updater changes or local writer retirement.
 | Pending batch | Reconcile only an exact published chain. Inspect an absent ref before reset. |
 | Pending check | Inspect for a usable success on the test merge before retiring it. |
 | Pending squash | Compare main and the Bot's merge. Recover a verified receipt before reset. |
+| Pending boundary probe | Set STOP, remove the digest and inspect the four targets and journal. Never replay the operation or clear its intent automatically. |
 | Pending control probe | Verify control stayed unchanged and inspect the rule denial. |
 | Business write refused | Inspect the stopped intent, branch rules, permissions and live head. If writing the refusal also failed, preserve the prior intent. |
 | Read or authentication refused | Check access and scope. No new stopped row is expected. |

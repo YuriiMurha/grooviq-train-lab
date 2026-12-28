@@ -96,6 +96,18 @@ class Transport:
 transport = Transport()
 
 
+def boundary_reason(message, target):
+    # Return only constant labels. Never include remote text, paths or identifiers.
+    words = message.lower().replace("-", " ")
+    labels = [word for word in ("protected branch", "rule violations", "force push",
+                                "pull request", "status check", "permission", "fast forward")
+              if word in words]
+    if target in ("write", "merge") and re.search(
+            rf"""(?:^|[\s'"`])\.github/workflows/lab-{target}\.yml(?=$|[\s'"`,:])""", message):
+        labels.append("workflow")
+    return ", ".join(labels) or "reason not recognised"
+
+
 def request(token, method, path, body=None, allowed=(200,), *, operation=None, denial=None):
     # Never follow redirects or replay a request. Only GETs share a socket.
     revoke = (method, path) == ("DELETE", "/installation/token")
@@ -131,18 +143,15 @@ def request(token, method, path, body=None, allowed=(200,), *, operation=None, d
             except (ValueError, AttributeError):
                 message = ""
             if denial is not None:
-                # A generic permission error, broken fixture or rate limit proves nothing.
-                need(isinstance(message, str) and len(raw) < 65537)
-                reason = message.lower()
-                if denial == "main":
-                    need("pull request" in reason and ("gh006" in reason or "must be made through" in reason))
-                elif denial == "state":
-                    need("gh013" in reason and "force push" in reason.replace("-", " "))
-                else:
-                    need(denial in ("write", "merge") and "without" in reason and "permission" in reason
-                         and "workflows" in reason.split("without", 1)[1]
-                         and f".github/workflows/lab-{denial}.yml" in reason)
-                return response.status
+                # Truncation can hide a rate limit. Other unknown wording is for operator review.
+                need(len(raw) <= 65536)
+                if not isinstance(message, str):
+                    message = ""
+                if response.status == 403 and ("rate limit" in message.lower() or b"rate limit" in raw.lower()
+                                               or response.getheader("Retry-After")
+                                               or response.getheader("X-RateLimit-Remaining") == "0"):
+                    raise Hold("rate limit during boundary probe")
+                return response.status, boundary_reason(message, denial)
             if not isinstance(message, str) or not ("GH013" in message or "Repository rule violations" in message):
                 raise Refused(response.status, operation)
             return None
@@ -545,15 +554,18 @@ class Train:
         def denied(label, method, path, payload, reason):
             self.boundary_pr(n, head)
             self.guard()
-            status = request(self.token, method, ROOT + "/" + path, payload, (403, 405, 422),
-                             operation="boundary probe", denial=reason)
-            if reason == "main":
-                need(self.ref("main") == self.main)
-            elif reason == "state":
-                need(self.ref(STATE) == self.state_ref)
+            allowed = (403, 405, 422) + ((409,) if reason == "main" else ())
+            status, evidence = request(self.token, method, ROOT + "/" + path, payload, allowed,
+                                       operation="boundary probe", denial=reason)
+            # Verify the actual target before reporting even an unfamiliar refusal.
+            if reason in ("main", "state"):
+                ref, expected = ("main", self.main) if reason == "main" else (STATE, self.state_ref)
+                need(self.ref(ref) == expected)
             else:
                 self.boundary_pr(n, head)
-            print(label, "denied", status, flush=True)
+                if reason == "merge":
+                    need(self.ref("main") == self.main)
+            print(label, "denied", status, evidence, flush=True)
 
         twin = self.new_commit(root, self.main, "Lab main policy fixture")
         denied("main", "PATCH", "git/refs/heads/main", dict(sha=twin, force=False), "main")
@@ -572,6 +584,7 @@ class Train:
         need(self.ci(head, PROBE_PR, n) == proof)
         denied("workflow PR", "PUT", f"pulls/{n}/merge", dict(sha=head, merge_method="squash"), "merge")
         self.journal(dict(self.state, pending=None), "boundary probes denied")
+        # A late write can arrive during journal publication. Check both surfaces once more.
         self.guard()
         self.boundary_pr(n, head)
         return "Four denials verified. Restore STOP and review the evidence."

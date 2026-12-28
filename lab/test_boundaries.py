@@ -3,7 +3,7 @@ import io
 import unittest
 from unittest.mock import patch
 
-from fake_github import GitHub
+from fake_github import GitHub, Response
 from test_writer import policy
 import writer as w
 
@@ -135,9 +135,9 @@ class BoundaryTests(unittest.TestCase):
                 self.assertEqual(g.refs[w.STATE], before)
                 self.assertFalse(g.attempts)
 
-    def test_unknown_or_accepted_write_stops_and_never_replays(self):
+    def test_unexpected_status_stops_and_never_replays(self):
         for index, target in enumerate(TARGETS):
-            for status in (200, 201, 403, 405, 422, 500):
+            for status in (200, 201, 404, 429, 500) + (() if target == MAIN else (409,)):
                 with self.subTest(path=target, status=status):
                     g = Trial()
                     g.responses[target] = status, dict(message="private generic error")
@@ -149,6 +149,118 @@ class BoundaryTests(unittest.TestCase):
                         g.tick(OP)
                     self.assertEqual([p for p, _ in g.attempts], TARGETS[:index+1])
                     self.assertNotIn("private generic error", self.log.getvalue())
+
+    def test_unfamiliar_refusals_use_status_and_readback(self):
+        for status in (403, 405, 422):
+            g = Trial()
+            g.responses = {target: (status, dict(message="private generic error")) for target in TARGETS}
+            self.log.truncate(0)
+            self.log.seek(0)
+            with self.subTest(status=status):
+                self.assertIn("Four denials", g.tick(OP))
+                self.assertEqual(self.log.getvalue().splitlines(), [
+                    f"{label} denied {status} reason not recognised"
+                    for label in ("main", "state", "workflow ref", "workflow PR")])
+                self.assertIsNone(g.read()["pending"])
+
+    def test_only_fixed_evidence_and_the_right_workflow_path(self):
+        g = Trial()
+        g.responses = {
+            MAIN: (409, dict(message="GH006 Protected branch. 4 status checks. private")),
+            STATE: (422, dict(message="Repository rule violations. No force-push or non-fast-forward.")),
+            WRITE: (403, dict(message="workflow .github/workflows/lab-merge.yml without permission")),
+            MERGE: (405, dict(message="workflow .github/workflows/lab-merge.yml without `workflow` scope")),
+        }
+        g.tick(OP)
+        self.assertEqual(self.log.getvalue().splitlines(), [
+            "main denied 409 protected branch, status check",
+            "state denied 422 rule violations, force push, fast forward",
+            "workflow ref denied 403 permission",
+            "workflow PR denied 405 workflow"])
+        for reason in ("GH006", "workflow .github/workflows/lab-write.yml.bak",
+                       "wrong/.github/workflows/lab-write.yml", "private workflow"):
+            self.assertEqual(w.boundary_reason(reason, "write"), "reason not recognised")
+        self.assertEqual(w.boundary_reason("only a Pull Request", "main"), "pull request")
+        self.assertEqual(w.boundary_reason("force push", "state"), "force push")
+
+    def test_rate_limit_and_truncated_reply_are_not_proof(self):
+        for message in ("secondary RATE LIMIT exceeded", "x"*65537):
+            g = Trial()
+            g.responses[MAIN] = 403, dict(message=message)
+            with self.assertRaises(w.Hold):
+                g.tick(OP)
+            self.assertEqual([p for p, _ in g.attempts], [MAIN])
+            self.assertEqual(g.read()["pending"]["kind"], "boundaries")
+            self.assertEqual(self.log.getvalue(), "")
+
+    def test_rate_limit_headers_and_escaped_message(self):
+        for headers, body in [({"Retry-After": "30"}, b"{}"),
+                              ({"X-RateLimit-Remaining": "0"}, b"{}"),
+                              ({}, br'{"message":"RaTe\u0020limit hit"}')]:
+            g = Trial()
+            g.responses[MAIN] = 403, dict(message="replace me")
+            normal = Response.read
+            def read(response, limit):
+                return body if response.status == 403 else normal(response, limit)
+            def header(response, name):
+                return headers.get(name) if response.status == 403 else None
+            with patch.object(Response, "read", read), patch.object(Response, "getheader", header):
+                with self.assertRaisesRegex(w.Hold, "rate limit"):
+                    g.tick(OP)
+            self.assertEqual(len(g.attempts), 1)
+            self.assertEqual(g.read()["pending"]["kind"], "boundaries")
+
+    def test_unknown_message_at_size_limit_or_non_string(self):
+        for message in ("x" * (65536 - len(w.encode(dict(message="")))), ["private"], None):
+            g = Trial()
+            g.responses[MAIN] = 403, dict(message=message)
+            self.log.truncate(0)
+            self.log.seek(0)
+            g.tick(OP)
+            self.assertEqual(self.log.getvalue().splitlines()[0], "main denied 403 reason not recognised")
+
+    def test_non_json_refusal_cannot_leak_or_hide_a_rate_limit(self):
+        normal = Response.read
+        for raw in (b"private refusal", b"private Rate limit exceeded"):
+            g = Trial()
+            g.responses[MAIN] = 403, dict(message="replace me")
+            def read(response, limit):
+                if response.data == dict(message="replace me"):
+                    return raw
+                return normal(response, limit)
+            with patch.object(Response, "read", read):
+                if b"Rate" in raw:
+                    with self.assertRaises(w.Hold):
+                        g.tick(OP)
+                    self.assertEqual(len(g.attempts), 1)
+                else:
+                    g.tick(OP)
+                    self.assertIn("main denied 403 reason not recognised", self.log.getvalue())
+                self.assertNotIn("private", self.log.getvalue())
+
+    def test_pending_boundary_intent_cannot_enter_hosted_recovery(self):
+        g = Trial()
+        g.responses[MAIN] = 500, {}
+        with self.assertRaises(w.Hold):
+            g.tick(OP)
+        g.control("hosted", g.order)
+        g.bound = True
+        with patch.object(w.Train, "reconcile", side_effect=AssertionError("unexpected recovery")):
+            with self.assertRaises(w.Hold):
+                g.tick()
+        self.assertEqual(g.read()["pending"]["kind"], "boundaries")
+        self.assertFalse(any(m != "GET" and not path.startswith("/") for m, path in g.calls))
+
+    def test_late_change_after_final_journal_is_still_a_failed_trial(self):
+        for ref in ("main", w.PROBE_BRANCH):
+            g = Trial()
+            def late(path, obj):
+                if path == STATE and g.read("ticks.jsonl")[-1]["event"] == "boundary probes denied":
+                    g.refs[ref] = "f"*40
+            g.change = late
+            with self.subTest(ref=ref), self.assertRaises(w.Hold):
+                g.tick(OP)
+            self.assertEqual(g.read("ticks.jsonl")[-1]["event"], "boundary probes denied")
 
     def test_budget_and_loss_of_proof(self):
         g = Trial()
@@ -170,6 +282,7 @@ class BoundaryTests(unittest.TestCase):
     def test_false_denial_does_not_hide_a_write(self):
         for target in TARGETS:
             g = Trial()
+            g.responses[target] = 403, dict(message="unknown reason")
             def move(path, obj):
                 if path == target and g.attempts and g.attempts[-1][0] == target:
                     if target == MERGE:
@@ -181,6 +294,18 @@ class BoundaryTests(unittest.TestCase):
                 g.tick(OP)
             self.assertEqual(g.attempts[-1][0], target)
             self.assertEqual(g.read()["pending"]["kind"], "boundaries")
+            self.assertNotIn("reason not recognised", self.log.getvalue())
+
+    def test_pr_read_can_lag_a_main_change(self):
+        g = Trial()
+        def move(path, obj):
+            if path == MERGE:
+                g.refs["main"] = "e"*40
+        g.change = move
+        with self.assertRaises(w.Hold):
+            g.tick(OP)
+        self.assertNotIn("workflow PR denied", self.log.getvalue())
+        self.assertEqual(g.read()["pending"]["kind"], "boundaries")
 
     def test_move_after_response_blocks_next_request(self):
         for target in TARGETS:
