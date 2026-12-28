@@ -13,21 +13,20 @@ scope. Missing evidence, pagination and extra access stop the run.
 
 ## Before testing
 
-Keep STOP and mode off through independent security review. Do not generate a
-key before approval. In Settings → Secrets and variables → Actions confirm
-neither TRAIN_APP_PRIVATE_KEY nor TRAIN_IDENTITY exists as a repository
-secret. Use environment secrets only and check those names again afterward.
-Confirm the App lists exactly one private key. If it lists more, stop and
-revoke the extras before proceeding. Immediately after saving the PEM,
-delete the downloaded .pem and its Trash copy, clear the clipboard and
-remove the entry from clipboard history, including Spotlight and clipboard
-managers. Revoke a misplaced key. Use the main-only merge-train environment
-with bypass disabled. Pin the reviewed writer digest in TRAIN_WRITER_SHA256. The protected
-variables TRAIN_APP_ID, TRAIN_CLIENT_ID and TRAIN_INSTALLATION_ID must match
-the corresponding string fields of the single-line TRAIN_IDENTITY environment
-secret. This keeps plain values out of the runner's step environment display.
-TRAIN_APP_PRIVATE_KEY is a separate environment secret. Never put values in
-the repository, workflow inputs, issues or logs.
+Keep STOP and mode off through independent security review. Quality verifies
+the main-only merge-train environment, disabled administrator bypass, and
+absence of TRAIN_APP_PRIVATE_KEY and TRAIN_IDENTITY from repository secrets.
+Once cleared, the owner generates exactly one key and sends the fresh download
+directly to the environment secret with the private setup command. Never
+open or copy the PEM. Confirm the local file was removed. Revoke a misplaced
+key or any extra key. Quality checks the secret names and scope again.
+
+Quality sets TRAIN_APP_ID, TRAIN_CLIENT_ID and TRAIN_INSTALLATION_ID in the
+environment and verifies them against the corresponding string fields of
+the single-line TRAIN_IDENTITY environment secret. Keep TRAIN_WRITER_SHA256
+unset outside supervised sessions. Set it only to the independently reviewed
+writer digest for the exact main revision. Remove it when stopping. Never
+put secret values in the repository, workflow inputs, issues or logs.
 
 1. Dispatch audit with STOP present. Verify scope independently. Check the
    control rule and read-only workflow defaults. Keep the existing four
@@ -128,13 +127,20 @@ does not authorize production use, updater changes or local writer retirement.
    an operator has reconciled the evidence. A STOP commit changes control,
    so removing STOP in another commit does not restore that epoch.
 
-   For a verified pending batch or squash, keep scheduled runs disabled.
-   After operator approval, an administrator can restore the control ref to
-   the **exact prior commit** recorded in the verified intent or active
-   batch. Check the original pins and mode before restoring that ref.
-   Permit a single supervised recovery tick only while the matching pending
-   intent is still present. Verify the receipt and set STOP again before
-   any further tick. If that is unsafe or GitHub no longer serves the proof,
+   For a verified pending batch or squash, remove the `merge-train` label
+   from **every unlanded pin** and verify their absence before restoring
+   control. Reconciliation can record the observed result without those
+   labels. A later tick cannot land the next pin while its label is absent.
+
+   After operator approval, verify the original pins, mode and pending intent.
+   An administrator can restore the control ref to the **exact prior commit**
+   recorded in that intent or active batch. Enable the reviewed workflow
+   and digest for supervised recovery. A scheduled tick may run first.
+   Check the journal before dispatching. Verify the receipt, restore STOP,
+   remove the digest and let in-flight runs finish. Only then may the
+   operator restore labels after rechecking the pins and approvals.
+
+   If recovery is unsafe or GitHub no longer serves the proof,
    leave STOP in place. Record a manual receipt in private Ops with original
    control, state, batch, run and attempt, PR heads, parents, landed trees,
    issuer, evidence links and disposition. It is an audit record only and
@@ -142,7 +148,8 @@ does not authorize production use, updater changes or local writer retirement.
    or unproven landing stopped. Never reset a pending epoch on guesswork.
 4. Only after reconciliation, retire the disposable batch and close old
    fixture PRs. Keep state history by committing the clean documents above
-   and empty JSONL files on top of state. Retain the archive. Confirm the
+   and empty JSONL files on top of state. Never copy `denied` into a clean
+   state. Repeat the denial probe for a new trial. Retain the archive. Confirm the
    four original checks, PR requirement, protected refs and STOP before a
    fresh trial with new pins. Never force-update main.
 

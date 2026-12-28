@@ -164,12 +164,22 @@ class Integration(unittest.TestCase):
                 g.tick()
             self.assertFalse(writes(g))
 
+    def test_probe_rejects_batch_ref_even_without_active_state(self):
+        g = GitHub()
+        g.refs[w.BATCH] = g.root
+        self.assertFalse(g.read().get("active"))
+        with self.assertRaises(w.Hold):
+            g.tick("prove-control")
+        self.assertFalse(writes(g))
+        self.assertNotIn("denied", g.read())
+
     def test_prove_control_denial(self):
         g = GitHub()
         g.denial = "generic refusal, private details"
         with self.assertRaisesRegex(w.Refused,"^business write refused 422$"):
             g.tick("prove-control")
         self.assertEqual(g.read()["stopped"]["reason"],"refused 422")
+        self.assertEqual(g.read()["stopped"]["intent"]["kind"], "control")
         for status in (200,500):
             g = GitHub()
             g.intercept = lambda m,p,b:(status,{}) if p=="git/refs/heads/"+w.CONTROL else None
@@ -208,6 +218,8 @@ class Integration(unittest.TestCase):
                 g.tick()
             self.assertIsNone(g.read()["pending"])
             self.assertEqual(g.read()["stopped"]["reason"],f"refused {status}")
+            kind = {"git/refs": "batch", "check-runs": "check", "pulls/1/merge": "squash"}[path]
+            self.assertEqual(g.read()["stopped"]["intent"]["kind"], kind)
             self.assertEqual(g.read("ticks.jsonl")[-1]["event"],f"refused {status}")
             with self.assertRaises(w.Hold):
                 g.tick()
@@ -222,8 +234,8 @@ class Integration(unittest.TestCase):
                 g.tick()
             self.assertFalse(writes(g))
 
-    def lost(self,path):
-        g = GitHub().ready()
+    def lost(self,path,count=1):
+        g = GitHub(count).ready()
         if path!="git/refs":
             g.tick()
         def lose(p,obj):
@@ -234,6 +246,19 @@ class Integration(unittest.TestCase):
             g.tick()
         g.change = lambda p,obj: None
         return g
+
+    def test_recover_squash_with_remaining_labels_withdrawn(self):
+        g = self.lost("pulls/1/merge", count=2)
+        landed = g.refs["main"]
+        g.pulls[2]["labels"] = []
+        g.tick()
+        self.assertIsNone(g.read()["pending"])
+        self.assertEqual(g.read("ledger.jsonl")[-1]["landed_prefix"], [[1, landed]])
+        with self.assertRaises(w.Hold):
+            g.tick()
+        self.assertFalse(writes(g))
+        self.assertFalse(g.pulls[2]["merged"])
+        self.assertEqual(g.refs["main"], landed)
 
     def test_uncertain_publication_and_squash(self):
         for path in ("git/refs","pulls/1/merge"):
@@ -778,6 +803,20 @@ class Integration(unittest.TestCase):
             with self.assertRaisesRegex(w.Hold, "insufficient sequence time"):
                 budget.reserve(1,1)
 
+    def test_revoke_after_request_deadline(self):
+        import io
+        g = GitHub().published()
+        def expire_after_token(path, obj):
+            if path == "/installation/repositories":
+                g.elapsed = w.transport.deadline + 1
+        g.change = expire_after_token
+        with patch.object(w.sys, "stderr", io.StringIO()) as err:
+            with self.assertRaisesRegex(w.Hold, "request deadline"):
+                g.tick()
+        self.assertEqual(g.calls[-1], ("DELETE", "/installation/token"))
+        self.assertEqual(err.getvalue(), "")
+        self.assertFalse(writes(g))
+
     def test_revoke_cannot_replace_success_or_failure(self):
         import io
         for failure in (False, True):
@@ -797,7 +836,7 @@ class Integration(unittest.TestCase):
                 else:
                     self.assertIn("Verified squash", g.tick())
                 self.assertEqual(disarmed, [(w.signal.ITIMER_REAL,0)])
-                self.assertIn("revocation unconfirmed",err.getvalue())
+                self.assertTrue(err.getvalue().startswith("::warning::Token revocation unconfirmed"))
                 self.assertNotIn("private details",err.getvalue())
 
     def test_stopped_ticks_report_only_known_kinds(self):

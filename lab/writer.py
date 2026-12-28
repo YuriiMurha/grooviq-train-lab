@@ -223,7 +223,7 @@ def run():
         try:
             request(token, "DELETE", "/installation/token", allowed=(204,))
         except Exception:
-            print("Warning: token revocation unconfirmed. Treat the token as live until expiry.", file=sys.stderr)
+            print("::warning::Token revocation unconfirmed. Treat the token as live until expiry.", file=sys.stderr)
 
 
 def validate_order(doc):
