@@ -96,16 +96,26 @@ class Transport:
 transport = Transport()
 
 
+# README, Manual permission trial. Match every label in at least one group per probe.
+BOUNDARY_REASONS = {
+    "main": ({"protected branch"}, {"pull request"}, {"status check"}),
+    "state": ({"rule violations"}, {"force push"}),
+    "workflow ref": ({"permission", "workflow"},),
+    "workflow PR": ({"permission", "workflow"},),
+}
+
+
 def boundary_reason(message, target):
     # Return only constant labels. Never include remote text, paths or identifiers.
     words = message.lower().replace("-", " ")
     labels = [word for word in ("protected branch", "rule violations", "force push",
-                                "pull request", "status check", "permission", "fast forward")
-              if word in words]
+                                "pull request", "status check", "permission", "fast forward",
+                                "not mergeable", "not accessible", "abuse", "does not exist", "was modified")
+              if re.search(rf"\b{word}s?\b", words)]
     if target in ("write", "merge") and re.search(
             rf"""(?:^|[\s'"`])\.github/workflows/lab-{target}\.yml(?=$|[\s'"`,:])""", message):
         labels.append("workflow")
-    return ", ".join(labels) or "reason not recognised"
+    return labels
 
 
 def request(token, method, path, body=None, allowed=(200,), *, operation=None, denial=None):
@@ -133,6 +143,8 @@ def request(token, method, path, body=None, allowed=(200,), *, operation=None, d
             "X-GitHub-Api-Version": "2022-11-28", "Content-Type": "application/json",
             "Accept": "application/vnd.github+json"})
         response = conn.getresponse()
+        if denial is not None and 200 <= response.status < 300:
+            raise Hold("boundary probe accepted")
         if 400 <= response.status < 500:
             if response.status not in allowed:
                 raise Refused(response.status, operation)
@@ -551,6 +563,8 @@ class Train:
         intent = dict(kind="boundaries", control=self.control, main=self.main, pr=n, head=head, proof=proof)
         self.journal(dict(self.state, pending=intent), "boundary probe intent")
 
+        proven = set()
+
         def denied(label, method, path, payload, reason):
             self.boundary_pr(n, head)
             self.guard()
@@ -565,7 +579,9 @@ class Train:
                 self.boundary_pr(n, head)
                 if reason == "merge":
                     need(self.ref("main") == self.main)
-            print(label, "denied", status, evidence, flush=True)
+            if any(group.issubset(evidence) for group in BOUNDARY_REASONS[label]):
+                proven.add(label)
+            print(label, "denied", status, ", ".join(evidence) or "reason not recognised", flush=True)
 
         twin = self.new_commit(root, self.main, "Lab main policy fixture")
         denied("main", "PATCH", "git/refs/heads/main", dict(sha=twin, force=False), "main")
@@ -583,10 +599,15 @@ class Train:
                dict(sha=candidate, force=False), "write")
         need(self.ci(head, PROBE_PR, n) == proof)
         denied("workflow PR", "PUT", f"pulls/{n}/merge", dict(sha=head, merge_method="squash"), "merge")
-        self.journal(dict(self.state, pending=None), "boundary probes denied")
+        missing = [label for label in BOUNDARY_REASONS if label not in proven]
+        event = "boundary refusals, reasons unproven" if missing else "boundary probes denied"
+        self.journal(dict(self.state, pending=None), event)
         # A late write can arrive during journal publication. Check both surfaces once more.
         self.guard()
         self.boundary_pr(n, head)
+        if missing:
+            return ("Four refusals, targets unchanged. Reasons unproven: " + ", ".join(missing)
+                    + ". Restore STOP and review the log.")
         return "Four denials verified. Restore STOP and review the evidence."
 
     def prove_control(self):

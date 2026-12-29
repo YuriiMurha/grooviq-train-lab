@@ -141,14 +141,31 @@ It saves a pending intent before testing four expected refusals in order.
 
 The operation never issues a passing check. Each refusal needs HTTP 403,
 405 or 422 (also 409 for main) and an unchanged target on read-back.
-Only fixed reason labels reach the log. Review `reason not recognised`
-before relying on the result. A rate limit, truncated response, timeout,
-unexpected status, moved target or missing proof stops the trial.
+Only fixed labels reach the log. A refusal counts toward verification
+only when the labels meet the rule for that probe. The `workflow` label
+requires the exact workflow path for that target.
+
+| Probe | Required labels |
+| --- | --- |
+| Main | Any of `protected branch`, `pull request`, `status check` |
+| State | Either `rule violations` or `force push` |
+| Workflow ref | Both `permission` and `workflow` |
+| Workflow PR | Both `permission` and `workflow` |
+
+If any reason is unproven, the writer clears the intent and records
+`boundary refusals, reasons unproven`. Restore STOP, remove the digest
+and review the log. This outcome cannot qualify the trial. A 2xx response
+stops the run with `boundary probe accepted`. Treat any stop after
+`boundary probe intent` as a pending boundary probe regardless of the
+message. Follow the hold table and inspect all four targets.
 
 After success, restore STOP and remove the digest. Require both a green
 run and its final `boundary probes denied` journal entry. Check for late
-writes and revocation warnings. Close the unmerged fixture PR and retire
-both branches before binding the fifth check.
+writes and revocation warnings. Verify main still equals the pre-trial
+main, state equals the final journal commit, `fixture/permission-write`
+equals main, and the fixture PR is open and unmerged. Treat any mismatch
+as an accepted write. Only after these checks may the operator close the
+PR and retire both branches before binding the fifth check.
 
 If a probe succeeds in writing, record the result, set STOP, clear the
 digest and preserve every ref and journal entry. Leave an empty main

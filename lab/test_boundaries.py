@@ -90,7 +90,7 @@ class BoundaryTests(unittest.TestCase):
     def test_exact_four_denials_and_preserved_journal(self):
         g = Trial()
         before = g.refs.copy()
-        self.assertIn("Four denials", g.tick(OP))
+        self.assertEqual(g.tick(OP), "Four denials verified. Restore STOP and review the evidence.")
         self.assertEqual([p for p, _ in g.attempts], TARGETS)
         main, state, workflow, merge = [b for _, b in g.attempts]
         self.assertFalse(main["force"])
@@ -137,12 +137,14 @@ class BoundaryTests(unittest.TestCase):
 
     def test_unexpected_status_stops_and_never_replays(self):
         for index, target in enumerate(TARGETS):
-            for status in (200, 201, 404, 429, 500) + (() if target == MAIN else (409,)):
+            for status in (200, 201, 204, 299, 404, 429, 500) + (() if target == MAIN else (409,)):
                 with self.subTest(path=target, status=status):
                     g = Trial()
                     g.responses[target] = status, dict(message="private generic error")
-                    with self.assertRaises(w.Hold):
+                    with self.assertRaises(w.Hold) as held:
                         g.tick(OP)
+                    if 200 <= status < 300:
+                        self.assertEqual(str(held.exception), "boundary probe accepted")
                     self.assertEqual(g.read()["pending"]["kind"], "boundaries")
                     self.assertEqual(g.calls[-1], ("DELETE", "/installation/token"))
                     with self.assertRaises(w.Hold):
@@ -157,11 +159,51 @@ class BoundaryTests(unittest.TestCase):
             self.log.truncate(0)
             self.log.seek(0)
             with self.subTest(status=status):
-                self.assertIn("Four denials", g.tick(OP))
+                self.assert_unproven(g, "main, state, workflow ref, workflow PR")
                 self.assertEqual(self.log.getvalue().splitlines(), [
                     f"{label} denied {status} reason not recognised"
                     for label in ("main", "state", "workflow ref", "workflow PR")])
                 self.assertIsNone(g.read()["pending"])
+
+    def assert_unproven(self, g, names):
+        self.assertEqual(g.tick(OP), f"Four refusals, targets unchanged. Reasons unproven: {names}. "
+                                     "Restore STOP and review the log.")
+        self.assertEqual(g.read("ticks.jsonl")[-1]["event"], "boundary refusals, reasons unproven")
+        self.assertIsNone(g.read()["pending"])
+        self.assertEqual([path for path, _ in g.attempts], TARGETS)
+        with self.assertRaises(w.Hold):
+            g.tick(OP)
+        self.assertEqual(len(g.attempts), 4)
+
+    def test_refusals_for_other_reasons_do_not_prove_permissions(self):
+        for answers, missing in [
+            ({WRITE: (422, "Rule violations"), MERGE: (405, "pull request")}, "workflow ref, workflow PR"),
+            ({MERGE: (405, "status check")}, "workflow PR"),
+            ({MAIN: (403, "force push"), STATE: (422, "protected branch")}, "main, state"),
+            ({WRITE: (403, "permission"), MERGE: (403, ".github/workflows/lab-merge.yml")}, "workflow ref, workflow PR"),
+            ({WRITE: (403, ".github/workflows/lab-write.yml"), MERGE: (403, "permission")}, "workflow ref, workflow PR"),
+        ]:
+            with self.subTest(answers=answers):
+                g = Trial()
+                g.responses = {target: (status, dict(message=msg)) for target, (status, msg) in answers.items()}
+                self.assert_unproven(g, missing)
+
+    def test_each_main_and_state_alternative_counts(self):
+        for main in ("protected branch", "pull request", "status checks"):
+            for state in ("repository rule violations", "force-push"):
+                with self.subTest(main=main, state=state):
+                    g = Trial()
+                    g.responses = {MAIN: (409, dict(message=main)), STATE: (422, dict(message=state))}
+                    self.assertEqual(g.tick(OP), "Four denials verified. Restore STOP and review the evidence.")
+                    self.assertEqual(g.read("ticks.jsonl")[-1]["event"], "boundary probes denied")
+
+    def test_diagnostic_labels_never_include_remote_text(self):
+        g = Trial()
+        g.responses[MERGE] = 405, dict(message="private: Not mergeable, not accessible, abuse, does not exist, was modified")
+        self.assert_unproven(g, "workflow PR")
+        self.assertEqual(self.log.getvalue().splitlines()[-1], "workflow PR denied 405 not mergeable, "
+                         "not accessible, abuse, does not exist, was modified")
+        self.assertNotIn("private", self.log.getvalue())
 
     def test_only_fixed_evidence_and_the_right_workflow_path(self):
         g = Trial()
@@ -171,7 +213,7 @@ class BoundaryTests(unittest.TestCase):
             WRITE: (403, dict(message="workflow .github/workflows/lab-merge.yml without permission")),
             MERGE: (405, dict(message="workflow .github/workflows/lab-merge.yml without `workflow` scope")),
         }
-        g.tick(OP)
+        self.assert_unproven(g, "workflow ref, workflow PR")
         self.assertEqual(self.log.getvalue().splitlines(), [
             "main denied 409 protected branch, status check",
             "state denied 422 rule violations, force push, fast forward",
@@ -179,9 +221,9 @@ class BoundaryTests(unittest.TestCase):
             "workflow PR denied 405 workflow"])
         for reason in ("GH006", "workflow .github/workflows/lab-write.yml.bak",
                        "wrong/.github/workflows/lab-write.yml", "private workflow"):
-            self.assertEqual(w.boundary_reason(reason, "write"), "reason not recognised")
-        self.assertEqual(w.boundary_reason("only a Pull Request", "main"), "pull request")
-        self.assertEqual(w.boundary_reason("force push", "state"), "force push")
+            self.assertEqual(w.boundary_reason(reason, "write"), [])
+        self.assertEqual(w.boundary_reason("only a Pull Request", "main"), ["pull request"])
+        self.assertEqual(w.boundary_reason("force push", "state"), ["force push"])
 
     def test_rate_limit_and_truncated_reply_are_not_proof(self):
         for message in ("secondary RATE LIMIT exceeded", "x"*65537):
